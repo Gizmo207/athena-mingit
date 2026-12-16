@@ -1,0 +1,161 @@
+# Builds Athena's MinGit from the pinned inputs in UPSTREAM.json (US-22.P9, packet 155). Binaries are built in CI
+# only (owner, Dec 15, 2026, Q2). A release is made only for a tag v<version>-athena.<n>.
+name: build
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*-athena.*"]
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Unit tests of the release tooling
+        run: python3 -m unittest discover -s tests -v
+      - name: Patch size cap (300 changed lines)
+        run: |
+          n=$(cat patches/*.patch | grep -E '^[+-]' | grep -vE '^(\+\+\+|---)' | wc -l)
+          echo "patch lines changed: $n"
+          test "$n" -le 300
+  mingit:
+    needs: unit
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [patched-a, patched-b, unpatched]
+    runs-on: windows-2025
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the pins
+        shell: pwsh
+        run: |
+          $u = Get-Content -Raw UPSTREAM.json | ConvertFrom-Json
+          "GFW_TAG=$($u.gfwTag)" >> $env:GITHUB_ENV
+          "GFW_TAG_OBJECT=$($u.gfwTagObject)" >> $env:GITHUB_ENV
+          "GFW_COMMIT=$($u.gfwCommit)" >> $env:GITHUB_ENV
+          "GFW_VERSION=$($u.version)" >> $env:GITHUB_ENV
+          "BUILD_EXTRA=$($u.buildExtra)" >> $env:GITHUB_ENV
+          "MINGW_PACKAGES=$($u.mingwPackages)" >> $env:GITHUB_ENV
+          "SOURCE_DATE_EPOCH=$($u.sourceDateEpoch)" >> $env:GITHUB_ENV
+      - uses: git-for-windows/setup-git-for-windows-sdk@aed153d1258c311b680b81584a72a1a4807401f0 # v2.2.1
+        with:
+          flavor: build-installers
+          architecture: x86_64
+      - name: Record the SDK this lane got (the SDK is not pinned; see README)
+        shell: bash
+        run: pacman -Q | sort > sdk-packages.txt && wc -l sdk-packages.txt && cat sdk-packages.txt
+      - name: Build MinGit (${{ matrix.lane }})
+        shell: bash
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          kind=patched; test "$LANE" = unpatched && kind=unpatched
+          bash scripts/ci/build-in-sdk.sh "$kind" out
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mingit-${{ matrix.lane }}
+          path: |
+            out/MinGit-*-64-bit.zip
+            out/source.tar.gz
+            sdk-packages.txt
+          if-no-files-found: error
+  verify:
+    needs: mingit
+    runs-on: ubuntu-24.04
+    outputs:
+      zip: ${{ steps.pin.outputs.zip }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: lanes
+      - name: Strip and zip each lane deterministically
+        run: |
+          set -eu
+          for lane in patched-a patched-b unpatched; do
+            mkdir -p "work/$lane"
+            unzip -q lanes/mingit-$lane/MinGit-*-64-bit.zip -d "work/$lane"
+            python3 scripts/athena_mingit.py strip "work/$lane"
+            python3 scripts/athena_mingit.py zip "work/$lane" "$lane.zip"
+          done
+          sha256sum patched-a.zip patched-b.zip unpatched.zip
+      - name: The two patched lanes agree
+        run: |
+          if python3 scripts/athena_mingit.py compare patched-a.zip patched-b.zip; then
+            echo "rule: bit-for-bit"
+          else
+            python3 scripts/athena_mingit.py compare patched-a.zip patched-b.zip --normalize-pe
+            echo "rule: equal after zeroing PE TimeDateStamp and CheckSum only"
+          fi
+      - name: The unpatched lane equals the official MinGit
+        run: |
+          set -eu
+          url=$(python3 -c "import json;print(json.load(open('UPSTREAM.json'))['officialMinGit']['url'])")
+          want=$(python3 -c "import json;print(json.load(open('UPSTREAM.json'))['officialMinGit']['sha256'])")
+          curl -fsSL --proto '=https' -o official.zip "$url"
+          echo "$want  official.zip" | sha256sum -c -
+          python3 scripts/athena_mingit.py compare-official unpatched.zip official.zip
+      - name: Name the release zip and write pin.json
+        id: pin
+        env:
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          v=$(python3 -c "import json;u=json.load(open('UPSTREAM.json'));print(u['version'])")
+          n=$(python3 -c "import json;u=json.load(open('UPSTREAM.json'));print(u['athenaBuild'])")
+          short=$(echo "$v" | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+)\.windows\.([0-9]+)$/\1.\2/')
+          zip="MinGit-$short-athena.$n-64-bit.zip"
+          tag="v$v-athena.$n"
+          mkdir dist-release
+          cp patched-a.zip "dist-release/$zip"
+          cp lanes/mingit-patched-a/source.tar.gz "dist-release/git-$v-athena.$n-source.tar.gz"
+          python3 scripts/athena_mingit.py pin "dist-release/$zip" --version "$v" --build "$n" \
+            --release-date "$(python3 -c "import json;print(json.load(open('UPSTREAM.json'))['upstreamReleaseDate'])")" \
+            --floor "$(python3 -c "import json;print(json.load(open('UPSTREAM.json'))['securityFloor'])")" \
+            --url "https://github.com/$REPO/releases/download/$tag/$zip" \
+            --source-url "https://github.com/$REPO" > dist-release/pin.json
+          (cd dist-release && sha256sum "$zip" pin.json "git-$v-athena.$n-source.tar.gz" > SHA256SUMS && cat SHA256SUMS)
+          echo "zip=$zip" >> "$GITHUB_OUTPUT"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$REF_NAME" != "$tag" ]; then echo "tag $REF_NAME is not $tag" >&2; exit 1; fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          path: dist-release/
+          if-no-files-found: error
+  release:
+    if: github.ref_type == 'tag'
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist-release
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist-release/*
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: gh release create "$REF_NAME" dist-release/* -R "$REPO" --title "$REF_NAME" --notes "Athena MinGit $REF_NAME. Verify with SHA256SUMS and gh attestation verify."

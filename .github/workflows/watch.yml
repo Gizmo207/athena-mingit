@@ -1,0 +1,33 @@
+# Daily check for a newer Git for Windows release (US-22.P9 staleness rule: Athena warns 45 days after the pinned
+# upstream release and refuses after 90). Opens one issue per new upstream tag; changes nothing else.
+name: watch
+on:
+  schedule:
+    - cron: "17 11 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+jobs:
+  upstream:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the newest stable Git for Windows tag with UPSTREAM.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -eu
+          pinned=$(python3 -c "import json;print(json.load(open('UPSTREAM.json'))['gfwTag'])")
+          latest=$(git ls-remote --tags --refs https://github.com/git-for-windows/git 'v*.windows.*' \
+            | sed 's#.*refs/tags/##' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+\.windows\.[0-9]+$' | sort -V | tail -1)
+          echo "pinned $pinned, latest stable $latest"
+          if [ "$latest" != "$pinned" ]; then
+            title="Upstream Git for Windows $latest is out (pinned: $pinned)"
+            if ! gh issue list -R "$REPO" --state open --search "\"$title\" in:title" --json number --jq '.[].number' | grep -q .; then
+              gh issue create -R "$REPO" --title "$title" --body "Rebuild athena-mingit from $latest, then pin the new release in Athena (packet 159 pattern). Athena warns 45 days after the pinned upstream release date and refuses after 90."
+            fi
+          fi

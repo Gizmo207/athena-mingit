@@ -1,0 +1,13 @@
+# Removed from the official MinGit for Athena's sandbox copy (US-22.P9 design §4.3, owner Q5 Dec 15, 2026: hooks,
+# sh.exe/MSYS and git-lfs are deferred to US-22.P10). One case-insensitive regular expression per line, matched
+# against the path inside the zip ('/' separators).
+^usr/
+^etc/(profile|profile\.d/|bash\.bashrc|ssh/|post-install/|gitattributes$)
+^(mingw64|ucrt64)/bin/git-credential-(manager|helper-selector)
+^ucrt64/libexec/git-core/git-credential-wincred\.exe$
+^ucrt64/doc/git-credential-manager/
+(^|/)scalar\.exe$
+(^|/)docx2txt
+(^|/)docx-strip-pii\.exe$
+brotli
+^mingw64/

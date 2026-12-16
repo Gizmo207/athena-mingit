@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Athena Architect <architect@athena.local>
+Date: Tue, 15 Dec 2026 22:45:00 -0500
+Subject: [PATCH 2/2] mingw: stand-in for /dev/null inside an AppContainer
+
+Inside a Windows AppContainer the null device may not be opened when its
+DACL names no AppContainer SID (the default on Windows Server 2025, and
+on Windows versions before the one that added ALL APPLICATION PACKAGES
+to DeviceNull). Every git child started with no_stdin, no_stdout or
+no_stderr then gets an invalid handle, and freopen("/dev/null") fails.
+
+Only when opening "/dev/null" fails with EACCES and the process token is
+an AppContainer, return a stand-in: for reads, the read end of an
+anonymous pipe whose write end is closed at once (EOF); for writes, a new
+temporary file in %TEMP% opened with FILE_FLAG_DELETE_ON_CLOSE. mingw_open,
+mingw_fopen and mingw_freopen use it (mingw_freopen tries the device first,
+because _wfreopen closes the stream even when the open fails). Outside an
+AppContainer, and for every other error, nothing changes.
+
+The Windows branch of start_command() also checks the /dev/null opens of
+suppressed stdio slots: a failure is an error, never an invalid handle
+silently given to the child.
+
+A write stand-in is a temporary file, so a large discarded output fills the
+temp folder's disk until the handle is closed (review F9). This only happens
+where the null device refuses the AppContainer: CI and older Windows.
+
+Athena-Patch: P2 (athena-mingit)
+---
+ compat/mingw.c | 135 +++++++++++++++++++++++++++++++++++++++++++++++++
+ run-command.c  |  17 +++++++
+ 2 files changed, 152 insertions(+)
+
+diff --git a/compat/mingw.c b/compat/mingw.c
+index 4c94e35..be146d1 100644
+--- a/compat/mingw.c
++++ b/compat/mingw.c
+@@ -1155,6 +1155,104 @@ static int is_local_named_pipe_path(const char *filename)
+ 		filename[9]);
+ }
+ 
++/*
++ * Athena P2 (athena-mingit): the null device inside an AppContainer.
++ *
++ * Opening "nul" is refused inside a Windows AppContainer when the null
++ * device's DACL names no AppContainer SID (the default on Windows Server
++ * 2025). Only then, and only for "/dev/null", a stand-in is returned:
++ * reads get the read end of an anonymous pipe whose write end is already
++ * closed (EOF at once); writes go to a new temporary file that Windows
++ * deletes when its last handle closes. Outside an AppContainer, or for any
++ * other error, the original error stands.
++ */
++static int is_in_app_container(void)
++{
++	static int cached = -1;
++
++	if (cached < 0) {
++		HANDLE token;
++		DWORD is_ac = 0, len = 0;
++
++		cached = 0;
++		if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
++			if (GetTokenInformation(token, TokenIsAppContainer, &is_ac,
++						sizeof(is_ac), &len) && is_ac)
++				cached = 1;
++			CloseHandle(token);
++		}
++	}
++	return cached;
++}
++
++static int null_device_denied(const char *filename)
++{
++	return filename && !strcmp(filename, "/dev/null") &&
++		errno == EACCES && is_in_app_container();
++}
++
++static int appcontainer_null_fallback(int oflags)
++{
++	SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL,
++				   (oflags & O_NOINHERIT) ? FALSE : TRUE };
++	wchar_t dir[MAX_PATH], path[MAX_PATH + 64];
++	static LONG counter;
++	HANDLE h;
++	int fd, i;
++
++	if ((oflags & O_ACCMODE) == O_RDONLY) {
++		HANDLE r, w;
++
++		if (!CreatePipe(&r, &w, &sa, 0)) {
++			errno = err_win_to_posix(GetLastError());
++			return -1;
++		}
++		CloseHandle(w);
++		fd = _open_osfhandle((intptr_t)r, O_RDONLY | O_BINARY);
++		if (fd < 0)
++			CloseHandle(r);
++		return fd;
++	}
++
++	if (!GetTempPathW(MAX_PATH, dir)) {
++		errno = err_win_to_posix(GetLastError());
++		return -1;
++	}
++	for (i = 0; i < 16; i++) {
++		_snwprintf(path, ARRAY_SIZE(path), L"%lsgit-null-%lu-%lu-%ld.tmp",
++			   dir, (unsigned long)GetCurrentProcessId(),
++			   (unsigned long)GetTickCount(),
++			   (long)InterlockedIncrement(&counter));
++		path[ARRAY_SIZE(path) - 1] = L'\0';
++		h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE,
++				FILE_SHARE_READ | FILE_SHARE_WRITE |
++				FILE_SHARE_DELETE, &sa, CREATE_NEW,
++				FILE_ATTRIBUTE_TEMPORARY |
++				FILE_FLAG_DELETE_ON_CLOSE, NULL);
++		if (h != INVALID_HANDLE_VALUE)
++			break;
++		if (GetLastError() != ERROR_FILE_EXISTS) {
++			errno = err_win_to_posix(GetLastError());
++			return -1;
++		}
++	}
++	if (h == INVALID_HANDLE_VALUE) {
++		errno = EEXIST;
++		return -1;
++	}
++	fd = _open_osfhandle((intptr_t)h, (oflags & O_ACCMODE) | O_BINARY);
++	if (fd < 0)
++		CloseHandle(h);
++	return fd;
++}
++
++static int stdio_mode_to_oflags(const char *otype)
++{
++	if (otype && otype[0] == 'r' && !strchr(otype, '+'))
++		return O_RDONLY | O_NOINHERIT;
++	return O_RDWR | O_NOINHERIT;
++}
++
+ int mingw_open (const char *filename, int oflags, ...)
+ {
+ 	static int append_atomically = -1;
+@@ -1213,6 +1311,9 @@ int mingw_open (const char *filename, int oflags, ...)
+ 
+ 	fd = open_fn(wfilename, oflags, mode);
+ 
++	if (fd < 0 && null_device_denied(filename))
++		return appcontainer_null_fallback(oflags);
++
+ 	/*
+ 	 * Internally, `_wopen()` uses the `CreateFile()` API with CREATE_NEW,
+ 	 * which may error out with ERROR_ACCESS_DENIED and an NtStatus of
+@@ -1304,6 +1405,16 @@ FILE *mingw_fopen (const char *filename, const char *otype)
+ 		return NULL;
+ 	}
+ 	file = _wfopen(wfilename, wotype);
++	if (!file && null_device_denied(filename)) {
++		int fd = appcontainer_null_fallback(stdio_mode_to_oflags(otype));
++
++		if (fd < 0)
++			return NULL;
++		file = _fdopen(fd, otype);
++		if (!file)
++			close(fd);
++		return file;
++	}
+ 	if (!file && GetLastError() == ERROR_INVALID_NAME)
+ 		errno = ENOENT;
+ 	if (file && hide && set_hidden_flag(wfilename, 1))
+@@ -1332,6 +1443,30 @@ FILE *mingw_freopen (const char *filename, const char *otype, FILE *stream)
+ 		error("could not unhide %s", filename);
+ 		return NULL;
+ 	}
++	if (filename && !strcmp(filename, "/dev/null") && is_in_app_container()) {
++		/*
++		 * _wfreopen() closes the stream even when the open fails, so
++		 * try the null device first and keep the stream on a denial.
++		 */
++		int oflags = stdio_mode_to_oflags(otype);
++		int fd = _wopen(L"nul", oflags | O_BINARY);
++
++		if (fd < 0 && errno == EACCES) {
++			fd = appcontainer_null_fallback(oflags);
++			if (fd < 0)
++				return NULL;
++			fflush(stream);
++			if (dup2(fd, fileno(stream)) < 0) {
++				close(fd);
++				return NULL;
++			}
++			close(fd);
++			clearerr(stream);
++			return stream;
++		}
++		if (fd >= 0)
++			close(fd);
++	}
+ 	file = _wfreopen(wfilename, wotype, stream);
+ 	if (file && hide && set_hidden_flag(wfilename, 1))
+ 		warning("could not mark '%s' as hidden.", filename);
+diff --git a/run-command.c b/run-command.c
+index f301dba..b4bcf15 100644
+--- a/run-command.c
++++ b/run-command.c
+@@ -945,6 +945,23 @@ int start_command(struct child_process *cmd)
+ 	else if (cmd->out > 1)
+ 		fhout = dup(cmd->out);
+ 
++	/*
++	 * Athena P2: a suppressed stdio slot whose /dev/null could not be
++	 * opened is an error, never an invalid handle given to the child.
++	 */
++	if (fhin < 0 || fhout < 0 || fherr < 0) {
++		failed_errno = errno;
++		cmd->pid = -1;
++		if (fhin < 0)
++			fhin = 0;
++		if (fhout < 0)
++			fhout = 1;
++		if (fherr < 0)
++			fherr = 2;
++		error_errno(_("cannot open /dev/null for %s"), cmd->args.v[0]);
++		goto cleanup_mingw;
++	}
++
+ 	if (cmd->git_cmd)
+ 		cmd->args.v = prepare_git_cmd(&nargv, sargv);
+ 	else if (cmd->use_shell) {
