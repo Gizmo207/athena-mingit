@@ -194,15 +194,110 @@ class WorkflowTests(unittest.TestCase):
         with open(os.path.join(ROOT, "UPSTREAM.json"), encoding="utf-8") as f:
             u = json.load(f)
         self.assertNotIn("gitSdk64", u)
-        for k in ("gfwTag", "gfwTagObject", "gfwCommit", "buildExtra", "mingwPackages", "sourceDateEpoch"):
+        for k in ("gfwTag", "gfwTagObject", "gfwCommit", "buildExtra", "mingwPackages", "sourceDateEpoch", "athenaBuild"):
             self.assertIn(k, u)
+        self.assertIn('"ATHENA_BUILD=$($u.athenaBuild)"', self.read("build.yml"))
 
     def test_each_lane_uploads_its_sdk_package_list(self):
         text = self.read("build.yml")
         step = text[text.index("name: mingit-${{ matrix.lane }}"):]
         step = step[:step.index("if-no-files-found")]
-        self.assertIn("sdk-packages.txt", step)
-        self.assertLess(text.index("pacman -Q | sort > sdk-packages.txt"), text.index("name: mingit-${{ matrix.lane }}"))
+        self.assertIn("out/sdk-packages.txt", step)
+        self.assertLess(text.index("pacman -Q | sort > out/sdk-packages.txt"), text.index("name: mingit-${{ matrix.lane }}"))
+
+    def test_lane_artifact_paths_are_all_under_out(self):
+        # (rev 1.4) upload-artifact roots the artifact at the paths' least common ancestor; verify reads
+        # lanes/mingit-<lane>/MinGit-*-64-bit.zip and lanes/mingit-patched-a/source.tar.gz, so that root must be out/.
+        text = self.read("build.yml")
+        step = text[text.index("name: mingit-${{ matrix.lane }}"):]
+        block = step[step.index("path: |") + len("path: |"):step.index("if-no-files-found")]
+        paths = [line.strip() for line in block.split("\n") if line.strip()]
+        self.assertEqual(paths, ["out/MinGit-*-64-bit.zip", "out/source.tar.gz", "out/sdk-packages.txt"])
+        self.assertIn("unzip -q lanes/mingit-$lane/MinGit-*-64-bit.zip", text)
+        self.assertIn("cp lanes/mingit-patched-a/source.tar.gz", text)
+
+
+class CheckoutAndBuildScriptTests(unittest.TestCase):
+    """(rev 1.4) Run 49929270920: CRLF patches, no /usr/bin/git for makepkg, a shallow fetch of a tag."""
+
+    def read(self, rel, mode="r"):
+        with open(os.path.join(ROOT, rel), mode) as f:
+            return f.read()
+
+    def test_checkout_converts_no_line_endings_and_the_patches_are_lf(self):
+        lines = [x.strip() for x in self.read(".gitattributes").split("\n") if x.strip() and not x.startswith("#")]
+        self.assertEqual(lines, ["* -text"])
+        for name in sorted(os.listdir(os.path.join(ROOT, "patches"))):
+            self.assertNotIn(b"\r", self.read(os.path.join("patches", name), "rb"), name)
+
+    def run_script(self, repo, lane="patched", drop=None):
+        import subprocess
+        import shutil
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with open(os.path.join(tmp, "cygpath"), "w") as f:
+            f.write("#!/bin/sh\necho \"$2\"\n")
+        os.chmod(os.path.join(tmp, "cygpath"), 0o755)
+        with open(os.path.join(tmp, "git"), "w") as f:  # past the guards, the first git call stops the script
+            f.write("#!/bin/sh\necho fake git >&2\nexit 99\n")
+        os.chmod(os.path.join(tmp, "git"), 0o755)
+        env = {"PATH": tmp + os.pathsep + os.environ.get("PATH", ""), "GFW_TAG": "v1", "GFW_TAG_OBJECT": "a",
+               "GFW_COMMIT": "b", "GFW_VERSION": "1", "ATHENA_BUILD": "1", "BUILD_EXTRA": "c",
+               "MINGW_PACKAGES": "d", "SOURCE_DATE_EPOCH": "1"}
+        if drop:
+            del env[drop]
+        p = subprocess.run(["bash", os.path.join(repo, "scripts", "ci", "build-in-sdk.sh"), lane, os.path.join(tmp, "out")],
+                           env=env, capture_output=True, text=True, timeout=60)
+        return p.returncode, p.stderr
+
+    def test_build_script_refuses_a_crlf_patch_before_anything_else(self):
+        import shutil
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo = os.path.join(tmp, "repo")
+        for d in ("scripts", "patches"):
+            shutil.copytree(os.path.join(ROOT, d), os.path.join(repo, d))
+        name = sorted(os.listdir(os.path.join(repo, "patches")))[0]
+        path = os.path.join(repo, "patches", name)
+        with open(path, "rb") as f:
+            data = f.read()
+        with open(path, "wb") as f:
+            f.write(data.replace(b"\n", b"\r\n"))
+        rc, err = self.run_script(repo)
+        self.assertEqual(rc, 5, err)
+        self.assertIn("a patch has CR bytes", err)
+        self.assertIn(name, err)
+
+    def test_build_script_needs_every_pin_and_a_known_lane(self):
+        rc, err = self.run_script(ROOT, drop="ATHENA_BUILD")
+        self.assertEqual((rc, err.strip()), (2, "missing ATHENA_BUILD"))
+        rc, err = self.run_script(ROOT, lane="other")
+        self.assertEqual((rc, err.strip()), (2, "lane must be patched or unpatched"))
+
+    def test_build_script_uses_please_sh_layout_and_checks_the_tag_in_a_full_clone(self):
+        s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
+        self.assertIn("url=https://github.com/git-for-windows/git.git\n", s)
+        self.assertIn('mirror="$pkg/git"\nsrc="$pkg/src/git"\n', s)
+        self.assertIn('git clone -q --bare "$url" "$mirror"\n', s)
+        self.assertIn('test "$(git -C "$mirror" cat-file -t "$GFW_TAG_OBJECT")" = tag || '
+                      '{ echo "$GFW_TAG_OBJECT is not a tag object" >&2; exit 3; }', s)
+        self.assertIn('rev-parse --verify -q "refs/tags/$GFW_TAG")" = "$GFW_TAG_OBJECT" || '
+                      '{ echo "tag object differs" >&2; exit 3; }', s)
+        self.assertEqual(s.count('rev-parse --verify -q "refs/tags/$GFW_TAG^{commit}")" = "$GFW_COMMIT" || '
+                                 '{ echo "tag commit differs" >&2; exit 3; }'), 2)
+        self.assertEqual(s.count("--depth"), 1)  # only the pinned build-extra and MINGW-packages commits
+        self.assertIn("printf '#!/bin/sh\\n\\nexec /ucrt64/bin/git.exe \"$@\"\\n' >/usr/bin/git", s)
+        self.assertIn('test -x /usr/bin/git || { echo "/usr/bin/git is not executable" >&2; exit 2; }', s)
+
+    def test_build_script_tags_the_patched_head_deterministically_and_installs_the_split_packages(self):
+        s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
+        self.assertIn('want="v$GFW_VERSION.athena.$ATHENA_BUILD"', s)
+        self.assertIn('GIT_COMMITTER_DATE="@$SOURCE_DATE_EPOCH +0000" git -C "$src" tag -a -m "Athena MinGit $want" "$want" HEAD', s)
+        self.assertIn("for-each-ref --points-at=HEAD --format='%(refname:short)' 'refs/tags/v[0-9]*')\" = \"$want\" ||\n"
+                      "  { echo \"the v* tag at HEAD is not exactly $want\" >&2; exit 3; }", s)
+        self.assertIn("describe --match='v[0-9]*' HEAD)\" = \"$want\" || { echo \"git describe is not $want\" >&2; exit 3; }", s)
+        self.assertIn("*.sig|*-git-archimport-*|*-git-cvs-*|*-git-p4-*|*-gitweb-*) ;;", s)
+        self.assertIn('--mingit "${pkgs[@]}"', s)
 
 
 if __name__ == "__main__":

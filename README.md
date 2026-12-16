@@ -42,6 +42,14 @@ Athena story US-22.P10. `etc/gitconfig` is replaced, byte for byte, by `athena/e
 
 1. Three Windows lanes in the Git for Windows SDK (build-installers flavor), each from a clean checkout of the pinned
    source inputs: `patched-a`, `patched-b` (same inputs, separate runners) and `unpatched`.
+   `scripts/ci/build-in-sdk.sh` uses the layout of build-extra's `please.sh build-mingw-w64-git` and of Git for Windows'
+   own git-artifacts workflow: `/usr/src/MINGW-packages/mingw-w64-git/git` is a bare clone of
+   `https://github.com/git-for-windows/git.git` (makepkg's source mirror) and `mingw-w64-git/src/git` the working clone;
+   the tag's object and commit are checked in that full clone; a `/usr/bin/git` stand-in runs the SDK's
+   `/ucrt64/bin/git.exe` for makepkg; the patched lanes tag their HEAD `v<version>.athena.<n>` (annotated, fixed tagger and
+   date), so both make the same package and `git version` prints `2.56.1.windows.2.athena.1`; every package built is
+   installed except archimport, cvs, p4 and gitweb, as Git for Windows does. `.gitattributes` (`* -text`) keeps every file
+   byte for byte on the Windows runners (the patches must stay LF).
 2. On Linux, each lane's MinGit zip is stripped and re-zipped deterministically (`scripts/athena_mingit.py`).
 3. `patched-a` and `patched-b` must be identical zips; if they are not, they must be equal after zeroing only the PE
    TimeDateStamp and CheckSum fields, and the job says which rule passed.
@@ -54,9 +62,9 @@ Athena story US-22.P10. `etc/gitconfig` is replaced, byte for byte, by `athena/e
 ## Verify a release yourself
 
 ```bash
-gh release download v2.56.1.windows.2-athena.1 -R <owner>/athena-mingit
+gh release download v2.56.1.windows.2-athena.1 -R Gizmo207/athena-mingit
 sha256sum -c SHA256SUMS
-gh attestation verify MinGit-2.56.1.2-athena.1-64-bit.zip -R <owner>/athena-mingit
+gh attestation verify MinGit-2.56.1.2-athena.1-64-bit.zip -R Gizmo207/athena-mingit
 ```
 
 ## License

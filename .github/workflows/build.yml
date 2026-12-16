@@ -1,5 +1,5 @@
-# Builds Athena's MinGit from the pinned inputs in UPSTREAM.json (US-22.P9, packet 155). Binaries are built in CI
-# only (owner, Dec 15, 2026, Q2). A release is made only for a tag v<version>-athena.<n>.
+# Builds Athena's MinGit from the pinned inputs in UPSTREAM.json (US-22.P9, packet 155 rev 1.4). Binaries are built in
+# CI only (owner, Dec 15, 2026, Q2). A release is made only for a tag v<version>-athena.<n>.
 name: build
 on:
   workflow_dispatch:
@@ -46,6 +46,7 @@ jobs:
           "GFW_TAG_OBJECT=$($u.gfwTagObject)" >> $env:GITHUB_ENV
           "GFW_COMMIT=$($u.gfwCommit)" >> $env:GITHUB_ENV
           "GFW_VERSION=$($u.version)" >> $env:GITHUB_ENV
+          "ATHENA_BUILD=$($u.athenaBuild)" >> $env:GITHUB_ENV
           "BUILD_EXTRA=$($u.buildExtra)" >> $env:GITHUB_ENV
           "MINGW_PACKAGES=$($u.mingwPackages)" >> $env:GITHUB_ENV
           "SOURCE_DATE_EPOCH=$($u.sourceDateEpoch)" >> $env:GITHUB_ENV
@@ -55,7 +56,7 @@ jobs:
           architecture: x86_64
       - name: Record the SDK this lane got (the SDK is not pinned; see README)
         shell: bash
-        run: pacman -Q | sort > sdk-packages.txt && wc -l sdk-packages.txt && cat sdk-packages.txt
+        run: mkdir -p out && pacman -Q | sort > out/sdk-packages.txt && wc -l out/sdk-packages.txt && cat out/sdk-packages.txt
       - name: Build MinGit (${{ matrix.lane }})
         shell: bash
         env:
@@ -63,13 +64,15 @@ jobs:
         run: |
           kind=patched; test "$LANE" = unpatched && kind=unpatched
           bash scripts/ci/build-in-sdk.sh "$kind" out
+      # Every path is under out/, so out/ is the artifact's root (upload-artifact uses the paths' least common
+      # ancestor) and verify finds lanes/mingit-<lane>/MinGit-*-64-bit.zip and source.tar.gz.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mingit-${{ matrix.lane }}
           path: |
             out/MinGit-*-64-bit.zip
             out/source.tar.gz
-            sdk-packages.txt
+            out/sdk-packages.txt
           if-no-files-found: error
   verify:
     needs: mingit
