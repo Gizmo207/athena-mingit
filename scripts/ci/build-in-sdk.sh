@@ -19,6 +19,9 @@ case "$lane" in
   *) echo "lane must be patched or unpatched" >&2; exit 2 ;;
 esac
 export SOURCE_DATE_EPOCH
+# (rev 1.6) Cargo's registry path is compiled into the Rust code's panic messages (sha1dc crate): the official build's
+# CARGO_HOME is its HOME (git-for-windows-automation: HOME=<workspace>\home), so the same path, backslashes included.
+export CARGO_HOME='D:\a\git-for-windows-automation\git-for-windows-automation\home\.cargo'
 # The patches must reach git am as committed, LF only (.gitattributes turns off checkout conversion; run 49929270920
 # got them as CRLF and git am --keep-cr failed on setup.c).
 rc=0; grep -l $'\r' "$repo"/patches/*.patch >&2 || rc=$?
@@ -51,7 +54,9 @@ test "$(git -C "$mirror" cat-file -t "$GFW_TAG_OBJECT")" = tag || { echo "$GFW_T
 test "$(git -C "$mirror" rev-parse --verify -q "refs/tags/$GFW_TAG")" = "$GFW_TAG_OBJECT" || { echo "tag object differs" >&2; exit 3; }
 test "$(git -C "$mirror" rev-parse --verify -q "refs/tags/$GFW_TAG^{commit}")" = "$GFW_COMMIT" || { echo "tag commit differs" >&2; exit 3; }
 # The working clone borrows the mirror's objects and gets only the pinned tag (please.sh takes the newest v* tag at HEAD).
-git clone -q --shared --no-checkout --no-tags -c core.autocrlf=false "$mirror" "$src"
+# (rev 1.6) core.autocrlf=true, as the SDK's /etc/gitconfig gives the official build: windres embeds
+# compat/win32/git.manifest byte for byte, and the official exes carry it with CRLF.
+git clone -q --shared --no-checkout --no-tags -c core.autocrlf=true "$mirror" "$src"
 git -C "$src" fetch -q --no-tags "$mirror" "refs/tags/$GFW_TAG:refs/tags/$GFW_TAG"
 test "$(git -C "$src" rev-parse --verify -q "refs/tags/$GFW_TAG^{commit}")" = "$GFW_COMMIT" || { echo "tag commit differs" >&2; exit 3; }
 git -C "$src" checkout -q --detach "$GFW_COMMIT"

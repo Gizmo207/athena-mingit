@@ -206,6 +206,10 @@ class Tests(unittest.TestCase):
         rc, out = quiet(am.cmd_compare_official, os.path.join(self.d, "un.zip"), os.path.join(self.d, "official.zip"))
         self.assertEqual(rc, 0, out)
         self.assertIn("Authenticode signatures removed: 1\n", out)
+        # (rev 1.6) the rule line and R2 on both sides
+        self.assertIn("rule: R3 (Authenticode signature removed), then R2 (CodeView RSDS GUID zeroed) and R1 (PE TimeDateStamp "
+                      "and CheckSum zeroed), the same on both sides\n", out)
+        self.assertIn("CodeView GUIDs zeroed: 2\n", out)
         bad = os.path.join(self.d, "bad")
         tree(bad, {"ucrt64/bin/git.exe": pe_image(guid=b"U" * 16, code=b"evil")})
         quiet(am.cmd_strip, bad)
@@ -213,6 +217,32 @@ class Tests(unittest.TestCase):
         rc, out = quiet(am.cmd_compare_official, os.path.join(self.d, "bad.zip"), os.path.join(self.d, "official.zip"))
         self.assertEqual(rc, 1)
         self.assertIn("differs: ucrt64/bin/git.exe", out)
+
+    def test_compare_official_needs_r2_on_both_sides(self):
+        # (rev 1.6) Without R2, or with R2 on one side only, the two builds differ; age and path stay compared.
+        off, un = am.authenticode_stripped(pe_image(guid=b"O" * 16, signed=True)), pe_image(guid=b"U" * 16)
+        n = am.pe_normalized
+        self.assertNotEqual(n(off), n(un))
+        self.assertNotEqual(n(am.codeview_guid_zeroed(off)), n(un))
+        self.assertNotEqual(n(off), n(am.codeview_guid_zeroed(un)))
+        self.assertEqual(n(am.codeview_guid_zeroed(off)), n(am.codeview_guid_zeroed(un)))
+        for other in (pe_image(guid=b"U" * 16, age=2), pe_image(guid=b"U" * 16, code=b"edit")):
+            self.assertNotEqual(n(am.codeview_guid_zeroed(off)), n(am.codeview_guid_zeroed(other)))
+        path = bytearray(un)
+        path[0x434] = ord("y")
+        self.assertNotEqual(n(am.codeview_guid_zeroed(off)), n(am.codeview_guid_zeroed(bytes(path))))
+        top = os.path.join(self.d, "o")
+        tree(top, {"ucrt64/bin/git.exe": pe_image(guid=b"O" * 16, signed=True)})
+        quiet(am.cmd_zip, top, os.path.join(self.d, "o.zip"))
+        bad = os.path.join(self.d, "b")
+        bad_rsds = bytearray(pe_image(guid=b"U" * 16))
+        bad_rsds[0x41C:0x420] = b"NB10"
+        tree(bad, {"ucrt64/bin/git.exe": bytes(bad_rsds)})
+        quiet(am.cmd_strip, bad)
+        quiet(am.cmd_zip, bad, os.path.join(self.d, "b.zip"))
+        rc, out = quiet(am.cmd_compare_official, os.path.join(self.d, "b.zip"), os.path.join(self.d, "o.zip"))
+        self.assertEqual(rc, 1)
+        self.assertIn("cannot apply rule R3 or R2 to ucrt64/bin/git.exe: a CodeView debug entry is not an RSDS record", out)
 
     def test_compare_rules_are_chosen_by_exact_flags(self):
         a, b = os.path.join(self.d, "a"), os.path.join(self.d, "b")
@@ -437,18 +467,20 @@ class CheckoutAndBuildScriptTests(unittest.TestCase):
         self.assertTrue(err.rstrip().endswith("a patch has CR bytes (the checkout converted it) or grep failed (2)"), err)
         self.assertNotIn("fake git", err)
 
-    def test_working_clone_keeps_lf_with_a_global_autocrlf_true(self):
-        # (rev 1.5, R14-C) the script's own clone line, run with core.autocrlf=true in the global config
+    def test_working_clone_converts_to_crlf_with_a_global_autocrlf_false(self):
+        # (rev 1.5, R14-C; rev 1.6: autocrlf=true like the official build) the script's own clone line, run with
+        # core.autocrlf=false in the global config
         import subprocess
         import shutil
         s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
-        line = 'git clone -q --shared --no-checkout --no-tags -c core.autocrlf=false "$mirror" "$src"\n'
+        line = 'git clone -q --shared --no-checkout --no-tags -c core.autocrlf=true "$mirror" "$src"\n'
         self.assertEqual(s.count(line), 1)
+        self.assertNotIn("autocrlf=false", s)
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         cfg = os.path.join(tmp, "gitconfig")
         with open(cfg, "w") as f:
-            f.write("[core]\n\tautocrlf = true\n[user]\n\tname = t\n\temail = t@t\n")
+            f.write("[core]\n\tautocrlf = false\n[user]\n\tname = t\n\temail = t@t\n")
         env = dict(os.environ, GIT_CONFIG_GLOBAL=cfg, GIT_CONFIG_NOSYSTEM="1", HOME=tmp)
         run = lambda cmd: subprocess.run(cmd, cwd=tmp, env=env, check=True, capture_output=True, shell=isinstance(cmd, str), executable="/bin/bash" if isinstance(cmd, str) else None)
         run(["git", "init", "-q", "w"])
@@ -457,11 +489,22 @@ class CheckoutAndBuildScriptTests(unittest.TestCase):
         run(["git", "-C", "w", "-c", "core.autocrlf=false", "add", "a.txt"])
         run(["git", "-C", "w", "commit", "-q", "-m", "a"])
         run(["git", "clone", "-q", "--bare", "w", "m.git"])
-        for name, cmd in (("src", line), ("ctl", line.replace(" -c core.autocrlf=false", ""))):
+        for name, cmd in (("src", line), ("ctl", line.replace(" -c core.autocrlf=true", ""))):
             run('mirror=m.git; src=%s; %s git -C "$src" checkout -q --detach HEAD' % (name, cmd))
             with open(os.path.join(tmp, name, "a.txt"), "rb") as f:
                 data = f.read()
-            self.assertEqual(data, b"one\ntwo\n" if name == "src" else b"one\r\ntwo\r\n", name)
+            self.assertEqual(data, b"one\r\ntwo\r\n" if name == "src" else b"one\ntwo\n", name)
+        st = subprocess.run(["git", "-C", "src", "status", "--porcelain"], cwd=tmp, env=env, capture_output=True, text=True)
+        self.assertEqual((st.returncode, st.stdout), (0, ""))
+
+    def test_build_uses_the_official_cargo_home(self):
+        # (rev 1.6) the Rust panic paths hold CARGO_HOME; the official one, exported before please.sh runs
+        s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
+        line = "export CARGO_HOME='D:\\a\\git-for-windows-automation\\git-for-windows-automation\\home\\.cargo'\n"
+        self.assertEqual(s.count(line), 1)
+        self.assertEqual(s.count("CARGO_HOME"), 2)
+        self.assertLess(s.index(line), s.index("please.sh build-mingw-w64-git"))
+        self.assertLess(s.index("set -euo pipefail"), s.index(line))
 
     def test_sdk_script_refuses_anything_but_two_full_commit_ids(self):
         import subprocess

@@ -268,7 +268,7 @@ def cmd_compare_official(unpatched, official):
     fu = zip_files(unpatched)
     fo["etc/gitconfig"] = fu.get("etc/gitconfig", b"")
     problems = []
-    signed = 0
+    signed = guids = 0
     for p in sorted(set(fo) | set(fu)):
         if p not in fo or p not in fu:
             problems.append("only in %s: %s" % ("unpatched" if p in fu else "official", p))
@@ -276,7 +276,9 @@ def cmd_compare_official(unpatched, official):
         try:
             x, y = authenticode_stripped(fo[p]), authenticode_stripped(fu[p])
             signed += (x != fo[p]) + (y != fu[p])
-            x, y = codeview_guid_zeroed(x), codeview_guid_zeroed(y)
+            x2, y2 = codeview_guid_zeroed(x), codeview_guid_zeroed(y)
+            guids += (x2 != x) + (y2 != y)
+            x, y = x2, y2
         except ValueError as e:
             problems.append("cannot apply rule R3 or R2 to %s: %s" % (p, e))
             continue
@@ -284,7 +286,10 @@ def cmd_compare_official(unpatched, official):
             problems.append("differs: " + p)
     for p in problems:
         print(p)
+    print("rule: R3 (Authenticode signature removed), then R2 (CodeView RSDS GUID zeroed) and R1 (PE TimeDateStamp and "
+          "CheckSum zeroed), the same on both sides")
     print("Authenticode signatures removed: %d" % signed)
+    print("CodeView GUIDs zeroed: %d" % guids)
     print("%d difference(s) between the unpatched build and the official MinGit" % len(problems))
     return 1 if problems else 0
 
