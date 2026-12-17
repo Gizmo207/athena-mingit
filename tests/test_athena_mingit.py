@@ -658,51 +658,179 @@ class CheckoutAndBuildScriptTests(unittest.TestCase):
         out = run(["env", "GIT_CONFIG_PARAMETERS=" + gcp, "git", "-C", "src", "describe", "--dirty", "--match=v[0-9]*"]).stdout.strip()
         self.assertEqual(out, "v1.0-dirty")
 
-    def test_build_logs_the_version_inputs_and_stops_on_a_dirty_unpatched_tree(self):
+    def test_build_logs_the_version_inputs_before_makepkg(self):
         s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
         for line in ('manifest="$src/compat/win32/git.manifest"\n',
                      'echo "build-in-sdk: CARGO_HOME=$CARGO_HOME"\n',
                      'echo "build-in-sdk: compat/win32/git.manifest: $(grep -c $\'\\r$\' "$manifest") of $(wc -l <"$manifest") lines end in CRLF"\n',
                      'porcelain="$(GIT_OPTIONAL_LOCKS=0 GIT_CONFIG_PARAMETERS="$gcp" git -C "$src" status --porcelain | wc -l)"\n',
                      'describe="$(GIT_CONFIG_PARAMETERS="$gcp" git -C "$src" describe --dirty --match=\'v[0-9]*\')"\n',
-                     'echo "build-in-sdk: with GIT_CONFIG_PARAMETERS=$gcp: git status --porcelain: $porcelain lines; git describe --dirty: $describe"\n',
-                     'if test "$describe" != "$want"; then\n'
-                     '  echo "git describe --dirty is $describe, not $want: the build would not carry the expected version" >&2; exit 6\n'
-                     'fi\n'):
+                     'echo "build-in-sdk: before makepkg, with GIT_CONFIG_PARAMETERS=$gcp: git status --porcelain: $porcelain lines; git describe --dirty: $describe"\n'):
             self.assertEqual(s.count(line), 1, line)
         self.assertLess(s.index("porcelain=\"$("), s.index("describe=\"$("))  # status first, and it takes no lock
-        self.assertLess(s.index("exit 6"), s.index("please.sh build-mingw-w64-git"))
+        # (rev 1.8) logged only: the gate moved to the tree makepkg built
+        self.assertNotIn('if test "$describe" != "$want"', s)
+        self.assertGreater(s.index("exit 6"), s.index("please.sh build-mingw-w64-git"))
 
-    def test_the_dirty_gate_stops_every_lane(self):
-        # (rev 1.7, Architect ruling Dec 16 2026) the patched lanes stop on a dirty describe too: the patched build ships
-        import subprocess
-        s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
-        a = s.index('if test "$describe" != "$want"; then\n')
-        gate = s[a:s.index("fi\n", a) + 3]
-        self.assertNotIn("lane", gate)
-        for lane, describe, rc in (("unpatched", "v1-dirty", 6), ("unpatched", "v1", 0),
-                                   ("patched", "v1.athena.1-dirty", 6), ("patched", "v1", 6), ("patched", "v1.athena.1", 0)):
-            want = "v1.athena.1" if lane == "patched" else "v1"
-            p = subprocess.run(["bash", "-c", 'lane=%s; describe=%s; want=%s\n%secho passed' % (lane, describe, want, gate)],
-                               capture_output=True, text=True, timeout=60)
-            self.assertEqual(p.returncode, rc, (lane, describe, p.stderr))
+    # (rev 1.8) run 49973122125: the tree was clean before makepkg, and the build was <version>.dirty again
 
-    def test_a_dirty_patched_tree_stops_the_build_before_please_sh(self):
-        # (rev 1.7, Architect ruling Dec 16 2026) the patched lane's describe is compared with its own tag
-        # (v<version>.athena.<build>); a -dirty or a wrong tag stops the lane with exit 6, before please.sh
-        import subprocess
+    BUILD_LINE = '(cd "$src" && env -u SOURCE_DATE_EPOCH /usr/src/build-extra/please.sh build-mingw-w64-git --only-x86_64 -o "$out/pkg" HEAD)'
+    CONF_LINES = ("grep -qF 'for c in \"$MAKEPKG_CONF.d\"/*.conf; do' /usr/share/makepkg/util/config.sh ||\n"
+                  "  { echo \"makepkg does not read /etc/makepkg_mingw.conf.d\" >&2; exit 3; }\n"
+                  "mkdir -p /etc/makepkg_mingw.conf.d\n"
+                  "printf 'SOURCE_DATE_EPOCH=%s\\n' \"$SOURCE_DATE_EPOCH\" >/etc/makepkg_mingw.conf.d/athena-source-date-epoch.conf\n"
+                  "echo \"build-in-sdk: makepkg starts without SOURCE_DATE_EPOCH (REPRODUCIBLE off, as in the official build); its config sets SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH\"\n")
+
+    def test_makepkg_starts_without_source_date_epoch_and_its_config_sets_the_official_one(self):
+        # as the official build (git-for-windows-automation run 46466952977, job pkg): no SOURCE_DATE_EPOCH when makepkg
+        # starts (makepkg f68b4e16 lines 82-87: REPRODUCIBLE off, so lines 1322-1326 touch nothing); makepkg's config,
+        # read at line 1035, sets the official value, which the official exes carry as their TimeDateStamps
         s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
-        self.assertIn('want="v$GFW_VERSION.athena.$ATHENA_BUILD"\n', s)
-        self.assertLess(s.index('want="v$GFW_VERSION.athena.$ATHENA_BUILD"\n'), s.index('if test "$describe" != "$want"; then\n'))
-        self.assertLess(s.index("exit 6"), s.index("please.sh build-mingw-w64-git"))
-        a = s.index('if test "$describe" != "$want"; then\n')
-        gate = s[a:s.index("fi\n", a) + 3]
-        for describe, rc in (("v2.56.1.windows.2.athena.1-dirty", 6), ("v2.56.1.windows.2", 6), ("v2.56.1.windows.2.athena.1", 0)):
-            p = subprocess.run(["bash", "-c", 'lane=patched; describe=%s; want=v2.56.1.windows.2.athena.1\n%secho passed' % (describe, gate)],
-                               capture_output=True, text=True, timeout=60)
-            self.assertEqual(p.returncode, rc, (describe, p.stderr))
-            if rc:
-                self.assertIn("git describe --dirty is %s, not v2.56.1.windows.2.athena.1" % describe, p.stderr)
+        self.assertEqual([x for x in s.split("\n") if "please.sh build-mingw-w64-git" in x and not x.startswith("#")],
+                         [self.BUILD_LINE])
+        self.assertEqual(s.count("env -u "), 1)
+        self.assertEqual(s.count(self.CONF_LINES), 1)
+        self.assertEqual(s.index(self.CONF_LINES) + len(self.CONF_LINES), s.index(self.BUILD_LINE))
+        self.assertEqual(s.count("/etc/makepkg_mingw.conf.d"), 3)
+        self.assertEqual(s.count("export SOURCE_DATE_EPOCH\n"), 1)
+        self.assertLess(s.index("export SOURCE_DATE_EPOCH\n"), s.index('GIT_COMMITTER_DATE="@$SOURCE_DATE_EPOCH +0000"'))
+
+    def test_the_config_guard_fails_closed(self):
+        import subprocess
+        import shutil
+        guard = self.CONF_LINES.split("mkdir")[0]
+        for text, rc in (('\t\tif [[ -d "$MAKEPKG_CONF.d" ]]; then\n\t\t\tfor c in "$MAKEPKG_CONF.d"/*.conf; do\n', 0), ("source_safe \"$MAKEPKG_CONF\"\n", 3)):
+            tmp = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, tmp, True)
+            with open(os.path.join(tmp, "config.sh"), "w") as f:
+                f.write(text)
+            p = subprocess.run(["bash", "-c", "set -euo pipefail\n" + guard.replace("/usr/share/makepkg/util/config.sh", "config.sh") + "echo passed"],
+                               cwd=tmp, capture_output=True, text=True, timeout=60)
+            self.assertEqual((p.returncode, p.stderr.strip()), (rc, "" if rc == 0 else "makepkg does not read /etc/makepkg_mingw.conf.d"))
+
+    # makepkg f68b4e16: usr/bin/makepkg lines 82-87, the config's .d files (util/config.sh, read at line 1035),
+    # extract_git's checkout, lines 1322-1326; then what GIT-VERSION-GEN runs and the SOURCE_DATE_EPOCH build() sees
+    FAKE_MAKEPKG = ("#!/bin/bash\n"
+                    "set -e\n"
+                    "REPRODUCIBLE=0\n"
+                    "if [[ -n $SOURCE_DATE_EPOCH ]]; then\n\tREPRODUCIBLE=1\nelse\n\tSOURCE_DATE_EPOCH=$(date +%s)\nfi\n"
+                    "export SOURCE_DATE_EPOCH\n"
+                    "if [[ -d \"$FAKE_CONF.d\" ]]; then\n\tfor c in \"$FAKE_CONF.d\"/*.conf; do\n\t\tsource $c\n\tdone\nfi\n"
+                    "GIT_CONFIG_PARAMETERS=\"$FAKE_GCP\" git checkout -q --force --no-track -B makepkg v1.0 --\n"
+                    "if (( REPRODUCIBLE )); then\n\tfind . -exec touch -h -d @$SOURCE_DATE_EPOCH {} +\nfi\n"
+                    "GIT_CONFIG_PARAMETERS=\"$FAKE_GCP\" git describe --dirty --match='v[0-9]*' >../describe.txt\n"
+                    "bash -c 'echo \"$SOURCE_DATE_EPOCH\"' >../sde.txt\n")
+
+    def makepkg_on_a_clean_crlf_clone(self, cmd, sde):
+        import shutil
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        run = self.make_racy_crlf_clone(tmp)
+        wait, reset = self.script_lines('t0="$(date +%s)"', 'git -C "$src" reset -q --hard HEAD')
+        run("src=src; " + wait + "\n" + reset)
+        with open(os.path.join(tmp, "please.sh"), "w") as f:
+            f.write(self.FAKE_MAKEPKG)
+        gcp = self.pkgbuild_gcp(tmp, [self.PKGBUILD_GCP]).stdout
+        conf = os.path.join(tmp, "etc", "makepkg_mingw.conf")
+        env = ["env"] + (["SOURCE_DATE_EPOCH=" + sde] if sde else ["-u", "SOURCE_DATE_EPOCH"]) + ["FAKE_GCP=" + gcp, "FAKE_CONF=" + conf]
+        code = cmd.replace("/usr/src/build-extra/please.sh", "bash " + os.path.join(tmp, "please.sh")).replace("/etc/makepkg_mingw.conf.d", conf + ".d")
+        run(env + ["bash", "-c", "set -euo pipefail; src=src; out=out\n" + code])
+        res = []
+        for name in ("describe.txt", "sde.txt"):
+            with open(os.path.join(tmp, name)) as f:
+                res.append(f.read().strip())
+        with open(os.path.join(tmp, "src", "f0.txt"), "rb") as f:
+            return res[0], f.read(), res[1]
+
+    def test_source_date_epoch_at_makepkg_start_makes_the_crlf_tree_dirty(self):
+        # the control: makepkg started with the job's SOURCE_DATE_EPOCH (rev 1.7's line) touches every file and the
+        # index to one second, and the clean CRLF clone reads as modified under the PKGBUILD's config
+        old = self.BUILD_LINE.replace("env -u SOURCE_DATE_EPOCH ", "")
+        self.assertEqual(self.makepkg_on_a_clean_crlf_clone(old, "1796057648"), ("v1.0-dirty", b"one\r\ntwo\r\n", "1796057648"))
+        describe, data, sde = self.makepkg_on_a_clean_crlf_clone(old, None)
+        self.assertEqual((describe, data), ("v1.0", b"one\r\ntwo\r\n"))
+        self.assertNotEqual(sde, "1796057648")  # without the config file, makepkg's own clock
+
+    def test_the_script_lines_give_a_clean_tree_and_the_official_source_date_epoch(self):
+        lines = self.CONF_LINES.split("mkdir", 1)[1]
+        self.assertEqual(self.makepkg_on_a_clean_crlf_clone("mkdir" + lines + self.BUILD_LINE, "1796057648"),
+                         ("v1.0", b"one\r\ntwo\r\n", "1796057648"))
+
+    def built_gate(self):
+        s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
+        a = s.index("for f in GIT-VERSION-FILE git-gui/GIT-VERSION-FILE; do\n")
+        b = s.index("esac\n", s.index('case "$built_version $built_gitgui" in\n')) + 5
+        return s, a, b, s[a:b]
+
+    def run_built_gate(self, lane, describe, version, gitgui):
+        import subprocess
+        import shutil
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.makedirs(os.path.join(tmp, "src", "git-gui"))
+        os.makedirs(os.path.join(tmp, "src", "compat", "win32"))
+        with open(os.path.join(tmp, "src", "compat", "win32", "git.manifest"), "wb") as f:
+            f.write(b"<a>\r\n</a>\r\nx\ry\n")  # two lines end in CRLF, one more has a CR
+        for rel, text in (("GIT-VERSION-FILE", version), (os.path.join("git-gui", "GIT-VERSION-FILE"), gitgui)):
+            if text is not None:
+                with open(os.path.join(tmp, "src", rel), "w") as f:
+                    f.write(text + "\n")
+        want = "v1.athena.1" if lane == "patched" else "v1"
+        git = ("git() { test \"$GIT_CONFIG_PARAMETERS\" = \"'core.autocrlf=false' 'core.eol=lf'\" || return 7; "
+               + ("echo %s; }\n" % describe if describe else "return 128; }\n"))
+        code = ("set -euo pipefail\nlane=%s; want=%s; src=src; gcp=\"'core.autocrlf=false' 'core.eol=lf'\"; "
+                "manifest=\"$src/compat/win32/git.manifest\"\n%s%secho passed\n") % (lane, want, git, self.built_gate()[3])
+        p = subprocess.run(["bash", "-c", code], cwd=tmp, capture_output=True, text=True, timeout=60)
+        return p.returncode, p.stdout, p.stderr
+
+    def test_the_built_tree_gate_stops_every_lane(self):
+        # (rev 1.8; Architect ruling Dec 16 2026: every lane) the describe of makepkg's working copy under the
+        # PKGBUILD's config, GIT-VERSION-FILE and git-gui/GIT-VERSION-FILE; exit 6 on any dirty or wrong version
+        self.assertNotIn("lane", self.built_gate()[3])
+        gg = "GITGUI_VERSION=0.21.GITGUI"
+        for lane, describe, version, gitgui, rc in (
+                ("unpatched", "v1", "GIT_VERSION=1", gg, 0),
+                ("unpatched", "v1", "GIT_VERSION=1\r", gg, 0),  # GIT-VERSION-FILE.in is CRLF in the CRLF tree
+                ("unpatched", "v1", "GIT_VERSION=1.dirty\r", gg, 6),
+                ("unpatched", "v1-dirty", "GIT_VERSION=1", gg, 6),
+                ("unpatched", "v1", "GIT_VERSION=1.dirty", gg, 6),
+                ("unpatched", "v1", "GIT_VERSION=1", "GITGUI_VERSION=0.21.GITGUI-dirty", 6),
+                ("unpatched", "v1", "GIT_VERSION=2", gg, 6),
+                ("unpatched", "v1", None, gg, 6),
+                ("unpatched", "v1", "GIT_VERSION=1", None, 6),
+                ("unpatched", None, "GIT_VERSION=1", gg, 6),
+                ("patched", "v1.athena.1", "GIT_VERSION=1.athena.1", gg, 0),
+                ("patched", "v1.athena.1-dirty", "GIT_VERSION=1.athena.1.dirty", gg, 6),
+                ("patched", "v1.athena.1", "GIT_VERSION=1.athena.1.dirty", gg, 6),
+                ("patched", "v1.athena.1", "GIT_VERSION=1.athena.1", "GITGUI_VERSION=0.21.GITGUI-dirty", 6),
+                ("patched", "v1", "GIT_VERSION=1", gg, 6)):
+            got, out, err = self.run_built_gate(lane, describe, version, gitgui)
+            self.assertEqual(got, rc, (lane, describe, version, gitgui, err))
+            self.assertEqual(out.endswith("passed\n"), rc == 0)
+            if version is not None and gitgui is not None:
+                self.assertIn("build-in-sdk: built tree: git describe --dirty: %s; %s; %s; compat/win32/git.manifest: 2 CRLF lines\n"
+                              % (describe or "(git describe failed)", version.rstrip("\r"), gitgui), out)
+        self.assertIn("the built tree is v1-dirty (GIT_VERSION=1), not v1 (GIT_VERSION=1): the build does not carry the expected version",
+                      self.run_built_gate("unpatched", "v1-dirty", "GIT_VERSION=1", gg)[2])
+        self.assertIn("the build is dirty: GIT_VERSION=1, GITGUI_VERSION=0.21.GITGUI-dirty",
+                      self.run_built_gate("unpatched", "v1", "GIT_VERSION=1", "GITGUI_VERSION=0.21.GITGUI-dirty")[2])
+        self.assertIn("src/git-gui/GIT-VERSION-FILE is missing: cannot tell which version was built",
+                      self.run_built_gate("patched", "v1.athena.1", "GIT_VERSION=1.athena.1", None)[2])
+
+    def test_the_gate_runs_on_the_tree_makepkg_built_before_any_mingit(self):
+        s, a, b, gate = self.built_gate()
+        self.assertEqual(s.count("exit 6"), 3)
+        self.assertTrue(all(a < m.start() < b for m in __import__("re").finditer("exit 6", s)))
+        self.assertLess(s.index(self.BUILD_LINE), a)  # after makepkg's checkout, prepare() and build()
+        self.assertLess(b, s.index("pkgs=()\n"))
+        self.assertLess(b, s.index("please.sh make_installers_from_mingw_w64_git"))
+        self.assertLess(s.index('want="v$GFW_VERSION.athena.$ATHENA_BUILD"\n'), a)
+        for line in ('built_describe="$(GIT_CONFIG_PARAMETERS="$gcp" git -C "$src" describe --dirty --match=\'v[0-9]*\')" || built_describe="(git describe failed)"\n',
+                     'built_version="$(cat "$src/GIT-VERSION-FILE")"; built_version="${built_version%$\'\\r\'}"\n',
+                     'built_gitgui="$(cat "$src/git-gui/GIT-VERSION-FILE")"\n',
+                     'want_version="GIT_VERSION=$(printf \'%s\' "${want#v}" | sed \'s/-/./g\')"\n'):
+            self.assertEqual(gate.count(line), 1, line)
+        self.assertIn('src="$pkg/src/git"\n', s)  # makepkg's own working copy (srcdir/git), which it checks out again
 
 if __name__ == "__main__":
     unittest.main()

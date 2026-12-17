@@ -19,6 +19,9 @@ Since rev 1.5 (owner decision D1) these are the inputs of the official v2.56.1.w
 - `sourceDateEpoch` 1796057648 (2026-11-30 16:54:08 UTC): makepkg's start time in the official build, which makepkg
   exports as SOURCE_DATE_EPOCH when none is set; the official exes carry it as their PE TimeDateStamp and the HTML
   docs as "Last updated".
+  Since rev 1.8 makepkg starts without it, as in the official build (with it set, makepkg touches every source file to
+  that time and git then reads the CRLF working tree as modified, so the build says `<version>.dirty`);
+  `build-in-sdk.sh` hands it to makepkg through `/etc/makepkg_mingw.conf.d/`, which makepkg reads after that check.
 Each lane still records its SDK (package list) in its log and uploads `sdk-packages.txt` (review R11-9).
 Workflow actions are pinned by commit SHA.
 

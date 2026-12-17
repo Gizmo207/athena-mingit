@@ -71,12 +71,12 @@ if test "$lane" = patched; then
   GIT_COMMITTER_NAME="athena-mingit" GIT_COMMITTER_EMAIL="athena-mingit@athena.local" \
     GIT_COMMITTER_DATE="@$SOURCE_DATE_EPOCH +0000" git -C "$src" tag -a -m "Athena MinGit $want" "$want" HEAD
 fi
-# (rev 1.7) Run 49958819851 built 2.56.1.windows.2.dirty (and 0.21.GITGUI-dirty): makepkg runs git under the PKGBUILD's
-# GIT_CONFIG_PARAMETERS (core.autocrlf off, core.eol lf), and Git for Windows compares whole seconds (no USE_NSEC), so
-# a file written in the same second as the index is "racy" and git compares its content: a CRLF file against its LF
-# blob, with no conversion, is "modified". The official build's index is written again by a later command (git reset
-# --hard, in its own workflow step after the clone and a fetch). The same here: wait for the next second, then
-# git reset --hard HEAD under the clone's own core.autocrlf=true; the content is clean, so it rewrites only the index.
+# (rev 1.7) makepkg runs git under the PKGBUILD's GIT_CONFIG_PARAMETERS (core.autocrlf off, core.eol lf), and Git for
+# Windows compares whole seconds (no USE_NSEC), so a file written in the same second as the index is "racy" and git
+# compares its content: a CRLF file against its LF blob, with no conversion, is "modified". Wait for the next second,
+# then git reset --hard HEAD under the clone's own core.autocrlf=true (the content is clean, so it rewrites only the
+# index): no entry is racy when makepkg checks the tree out again. (rev 1.8) This alone did not stop run 49973122125
+# from building <version>.dirty; the cause was SOURCE_DATE_EPOCH (see the makepkg call below).
 t0="$(date +%s)"; while test "$(date +%s)" -le "$t0"; do sleep 0.2; done
 git -C "$src" reset -q --hard HEAD
 # What GIT-VERSION-GEN will see: the PKGBUILD's own GIT_CONFIG_PARAMETERS value, read from the pinned PKGBUILD.
@@ -88,16 +88,45 @@ echo "build-in-sdk: CARGO_HOME=$CARGO_HOME"
 echo "build-in-sdk: compat/win32/git.manifest: $(grep -c $'\r$' "$manifest") of $(wc -l <"$manifest") lines end in CRLF"
 porcelain="$(GIT_OPTIONAL_LOCKS=0 GIT_CONFIG_PARAMETERS="$gcp" git -C "$src" status --porcelain | wc -l)"
 describe="$(GIT_CONFIG_PARAMETERS="$gcp" git -C "$src" describe --dirty --match='v[0-9]*')"
-echo "build-in-sdk: with GIT_CONFIG_PARAMETERS=$gcp: git status --porcelain: $porcelain lines; git describe --dirty: $describe"
-# Every lane (Architect ruling, Dec 16 2026): the patched build ships, and it must not carry a -dirty version either.
-if test "$describe" != "$want"; then
-  echo "git describe --dirty is $describe, not $want: the build would not carry the expected version" >&2; exit 6
-fi
+echo "build-in-sdk: before makepkg, with GIT_CONFIG_PARAMETERS=$gcp: git status --porcelain: $porcelain lines; git describe --dirty: $describe"
 test "$(git -C "$src" for-each-ref --points-at=HEAD --format='%(refname:short)' 'refs/tags/v[0-9]*')" = "$want" ||
   { echo "the v* tag at HEAD is not exactly $want" >&2; exit 3; }
 test "$(git -C "$src" describe --match='v[0-9]*' HEAD)" = "$want" || { echo "git describe is not $want" >&2; exit 3; }
 mkdir -p "$out/pkg"
-(cd "$src" && /usr/src/build-extra/please.sh build-mingw-w64-git --only-x86_64 -o "$out/pkg" HEAD)
+# (rev 1.8) Run 49973122125 built <version>.dirty again although the tree above was clean: the workflow sets
+# SOURCE_DATE_EPOCH for the whole job, and makepkg (git-sdk-64 f68b4e16, usr/bin/makepkg lines 82-87 and 1322-1326)
+# then turns on REPRODUCIBLE and, after its checkout and prepare(), touches every file under src/ (.git/index too) to
+# that time. Every entry is racy then, git compares contents with the PKGBUILD's core.autocrlf off, and each CRLF
+# file reads as modified. The official build (git-for-windows-automation run 46466952977, job pkg) has no
+# SOURCE_DATE_EPOCH when makepkg starts: REPRODUCIBLE stays off, nothing is touched, and makepkg exports its own start
+# time, 1796057648, which the official exes carry as their PE and export-table TimeDateStamp. The same here: makepkg
+# starts without it, and a makepkg config file sets the official value (makepkg reads its config at line 1035, after
+# the REPRODUCIBLE check, and keeps the variable exported).
+grep -qF 'for c in "$MAKEPKG_CONF.d"/*.conf; do' /usr/share/makepkg/util/config.sh ||
+  { echo "makepkg does not read /etc/makepkg_mingw.conf.d" >&2; exit 3; }
+mkdir -p /etc/makepkg_mingw.conf.d
+printf 'SOURCE_DATE_EPOCH=%s\n' "$SOURCE_DATE_EPOCH" >/etc/makepkg_mingw.conf.d/athena-source-date-epoch.conf
+echo "build-in-sdk: makepkg starts without SOURCE_DATE_EPOCH (REPRODUCIBLE off, as in the official build); its config sets SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
+(cd "$src" && env -u SOURCE_DATE_EPOCH /usr/src/build-extra/please.sh build-mingw-w64-git --only-x86_64 -o "$out/pkg" HEAD)
+# (rev 1.8) The gate runs on the tree makepkg built: its working copy src/git after its own checkout, prepare() and
+# build(), and the version files make wrote there. Every lane (Architect ruling, Dec 16 2026: the patched build ships),
+# fail closed (status 6) before any MinGit is made.
+for f in GIT-VERSION-FILE git-gui/GIT-VERSION-FILE; do
+  test -r "$src/$f" || { echo "$src/$f is missing: cannot tell which version was built" >&2; exit 6; }
+done
+# GIT-VERSION-GEN copies the line ending of GIT-VERSION-FILE.in, which the CRLF working tree has as CRLF; make reads
+# the line without its CR, and so does the gate.
+built_version="$(cat "$src/GIT-VERSION-FILE")"; built_version="${built_version%$'\r'}"
+built_gitgui="$(cat "$src/git-gui/GIT-VERSION-FILE")"
+built_describe="$(GIT_CONFIG_PARAMETERS="$gcp" git -C "$src" describe --dirty --match='v[0-9]*')" || built_describe="(git describe failed)"
+echo "build-in-sdk: built tree: git describe --dirty: $built_describe; $built_version; $built_gitgui; compat/win32/git.manifest: $(grep -c $'\r$' "$manifest") CRLF lines"
+want_version="GIT_VERSION=$(printf '%s' "${want#v}" | sed 's/-/./g')"
+if test "$built_describe" != "$want" || test "$built_version" != "$want_version"; then
+  echo "the built tree is $built_describe ($built_version), not $want ($want_version): the build does not carry the expected version" >&2; exit 6
+fi
+case "$built_version $built_gitgui" in
+  *dirty*) echo "the build is dirty: $built_version, $built_gitgui" >&2; exit 6 ;;
+esac
 # Install every package please.sh built, except the .sig files and the ones Git for Windows' git-artifacts workflow
 # also leaves out (archimport, cvs, p4, gitweb): the SDK's own split packages (credential-wincred,
 # for-windows-addons, ...) require git=<their version>, so git alone would not install.
