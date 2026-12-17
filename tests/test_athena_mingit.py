@@ -24,6 +24,43 @@ def pe(stamp, checksum, body=b"code"):
     return bytes(b)
 
 
+def pe_image(guid=b"G" * 16, age=1, code=b"code", signed=False, symbols=False):
+    """A PE32+ file like cv2pdb's output: .text, then a .debug section holding the debug directory (one CodeView entry)
+    and its RSDS record (GUID, age, PDB path); optionally a COFF symbol table and an Authenticode certificate table."""
+    opt = 0x40 + 24
+    secs = opt + 240
+    b = bytearray(0x600)
+    b[0:2] = b"MZ"
+    struct.pack_into("<I", b, 0x3C, 0x40)
+    b[0x40:0x44] = b"PE\0\0"
+    struct.pack_into("<HHI", b, 0x44, 0x8664, 2, 0x692B8900)
+    struct.pack_into("<H", b, 0x40 + 20, 240)
+    struct.pack_into("<H", b, opt, 0x20B)
+    struct.pack_into("<I", b, opt + 108, 16)
+    for i, (name, va, raw, vsz) in enumerate([(b".text", 0x1000, 0x200, 0x200), (b".debug", 0x2000, 0x400, 0x9C)]):
+        s0 = secs + 40 * i
+        b[s0:s0 + len(name)] = name
+        struct.pack_into("<IIII", b, s0 + 8, vsz, va, 0x200, raw)
+    b[0x200:0x200 + len(code)] = code
+    struct.pack_into("<II", b, opt + 112 + 6 * 8, 0x2000, 28)
+    struct.pack_into("<IIIIII", b, 0x400 + 4, 0, 0, 2, 24 + 9, 0x201C, 0x41C)
+    b[0x41C:0x420] = b"RSDS"
+    b[0x420:0x430] = guid
+    struct.pack_into("<I", b, 0x430, age)
+    b[0x434:0x43D] = b"x\\git.pdb"
+    if symbols:
+        struct.pack_into("<II", b, 0x40 + 12, len(b), 1)
+        b += b"sym".ljust(18, b"\0") + struct.pack("<I", 4 + 3)
+        b += b"abc"
+    if signed:
+        start = (len(b) + 7) // 8 * 8
+        b += b"\0" * (start - len(b))
+        cert = struct.pack("<IHH", 8 + 24, 0x0200, 2) + b"P" * 24
+        struct.pack_into("<II", b, opt + 112 + 4 * 8, start, len(cert))
+        b += cert
+    return bytes(b)
+
+
 def tree(top, extra=None):
     files = {
         "cmd/git.exe": pe(1, 2),
@@ -127,6 +164,78 @@ class Tests(unittest.TestCase):
         quiet(am.cmd_zip, bad, os.path.join(self.d, "bad.zip"))
         self.assertEqual(quiet(am.cmd_compare_official, os.path.join(self.d, "bad.zip"), os.path.join(self.d, "official.zip"))[0], 1)
 
+    def test_codeview_rule_zeroes_only_the_16_guid_bytes(self):
+        a, b = pe_image(guid=b"A" * 16), pe_image(guid=b"B" * 16)
+        self.assertNotEqual(a, b)
+        self.assertEqual(am.codeview_guid_zeroed(a), am.codeview_guid_zeroed(b))
+        changed = [i for i in range(len(a)) if am.codeview_guid_zeroed(a)[i] != a[i]]
+        self.assertEqual(changed, list(range(0x420, 0x430)))
+        self.assertNotEqual(am.codeview_guid_zeroed(pe_image(age=1)), am.codeview_guid_zeroed(pe_image(age=2)))
+        self.assertNotEqual(am.codeview_guid_zeroed(pe_image(code=b"aaaa")), am.codeview_guid_zeroed(pe_image(code=b"bbbb")))
+        self.assertEqual(am.codeview_guid_zeroed(b"not a pe"), b"not a pe")
+        bad = bytearray(a)
+        bad[0x41C:0x420] = b"NB10"
+        with self.assertRaises(ValueError):
+            am.codeview_guid_zeroed(bytes(bad))
+
+    def test_authenticode_rule_gives_back_the_unsigned_file(self):
+        for symbols in (False, True):
+            u, s = pe_image(symbols=symbols), pe_image(symbols=symbols, signed=True)
+            self.assertNotEqual(u, s)
+            self.assertEqual(am.authenticode_stripped(s), u)
+            self.assertEqual(am.authenticode_stripped(u), u)
+        s = pe_image(signed=True)
+        t = pe_image(symbols=True, signed=True)  # 7 bytes of padding at 0x619..0x61f
+        for bad in (s + b"\0", s[:-1], t[:0x61C] + b"\1" + t[0x61D:]):
+            with self.assertRaises(ValueError):
+                am.authenticode_stripped(bad)
+        start = struct.unpack_from("<I", s, 0x40 + 24 + 112 + 4 * 8)[0]
+        rev = bytearray(s)
+        struct.pack_into("<H", rev, start + 4, 0x0100)
+        with self.assertRaises(ValueError):
+            am.authenticode_stripped(bytes(rev))
+
+    def test_compare_official_removes_signatures_and_guids_only(self):
+        off = os.path.join(self.d, "official")
+        tree(off, {"ucrt64/bin/git.exe": pe_image(guid=b"O" * 16, signed=True)})
+        quiet(am.cmd_zip, off, os.path.join(self.d, "official.zip"))
+        un = os.path.join(self.d, "un")
+        tree(un, {"ucrt64/bin/git.exe": pe_image(guid=b"U" * 16)})
+        quiet(am.cmd_strip, un)
+        quiet(am.cmd_zip, un, os.path.join(self.d, "un.zip"))
+        rc, out = quiet(am.cmd_compare_official, os.path.join(self.d, "un.zip"), os.path.join(self.d, "official.zip"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Authenticode signatures removed: 1\n", out)
+        bad = os.path.join(self.d, "bad")
+        tree(bad, {"ucrt64/bin/git.exe": pe_image(guid=b"U" * 16, code=b"evil")})
+        quiet(am.cmd_strip, bad)
+        quiet(am.cmd_zip, bad, os.path.join(self.d, "bad.zip"))
+        rc, out = quiet(am.cmd_compare_official, os.path.join(self.d, "bad.zip"), os.path.join(self.d, "official.zip"))
+        self.assertEqual(rc, 1)
+        self.assertIn("differs: ucrt64/bin/git.exe", out)
+
+    def test_compare_rules_are_chosen_by_exact_flags(self):
+        a, b = os.path.join(self.d, "a"), os.path.join(self.d, "b")
+        tree(a, {"ucrt64/bin/git.exe": pe_image(guid=b"A" * 16)})
+        tree(b, {"ucrt64/bin/git.exe": pe_image(guid=b"B" * 16)})
+        za, zb = os.path.join(self.d, "a.zip"), os.path.join(self.d, "b.zip")
+        quiet(am.cmd_zip, a, za)
+        quiet(am.cmd_zip, b, zb)
+        self.assertEqual(quiet(am.main, ["compare", za, zb])[0], 1)
+        self.assertEqual(quiet(am.main, ["compare", za, zb, "--normalize-pe"])[0], 1)
+        self.assertEqual(quiet(am.main, ["compare", za, zb, "--zero-codeview-guid"])[0], 0)
+        self.assertEqual(quiet(am.main, ["compare", za, zb, "--zero-codeview-guid", "--normalize-pe"])[0], 0)
+        self.assertEqual(quiet(am.main, ["compare", za, zb, "--zero-codeview-guid", "--zero-codeview-guid"])[0], 2)
+        self.assertEqual(quiet(am.main, ["compare", za, zb, "--loose"])[0], 2)
+
+    def test_strip_drops_the_dlls_only_git_credential_manager_uses(self):
+        top = os.path.join(self.d, "m")
+        gcm = ["ucrt64/bin/libSkiaSharp.dll", "ucrt64/bin/libHarfBuzzSharp.dll", "ucrt64/bin/msalruntime.dll", "ucrt64/bin/av_libglesv2.dll"]
+        tree(top, dict([(g, b"x") for g in gcm] + [("ucrt64/bin/libcurl-4.dll", b"x"), ("ucrt64/bin/msalruntime.dll.txt", b"x")]))
+        quiet(am.cmd_strip, top)
+        self.assertEqual(am.list_files(top), ["cmd/git.exe", "etc/fstab", "etc/gitconfig", "ucrt64/bin/git.exe",
+                                              "ucrt64/bin/libcurl-4.dll", "ucrt64/bin/msalruntime.dll.txt"])
+
     def test_zip_names_that_could_escape_are_refused(self):
         z = os.path.join(self.d, "evil.zip")
         with zipfile.ZipFile(z, "w") as f:
@@ -193,10 +302,24 @@ class WorkflowTests(unittest.TestCase):
     def test_upstream_pins_only_inputs_the_build_uses(self):
         with open(os.path.join(ROOT, "UPSTREAM.json"), encoding="utf-8") as f:
             u = json.load(f)
-        self.assertNotIn("gitSdk64", u)
-        for k in ("gfwTag", "gfwTagObject", "gfwCommit", "buildExtra", "mingwPackages", "sourceDateEpoch", "athenaBuild"):
+        for k in ("gfwTag", "gfwTagObject", "gfwCommit", "gitSdk64", "buildExtra", "mingwPackages", "sourceDateEpoch", "athenaBuild"):
             self.assertIn(k, u)
-        self.assertIn('"ATHENA_BUILD=$($u.athenaBuild)"', self.read("build.yml"))
+        text = self.read("build.yml")
+        self.assertIn('"ATHENA_BUILD=$($u.athenaBuild)"', text)
+        self.assertIn('"GIT_SDK_64=$($u.gitSdk64)"', text)
+        self.assertIn('run: bash scripts/ci/setup-sdk.sh "$GIT_SDK_64" "$BUILD_EXTRA" D:/git-sdk-64-build-installers\n', text)
+        self.assertNotIn("setup-git-for-windows-sdk@", text)
+
+    def test_pins_are_those_of_the_official_build(self):
+        # (rev 1.5, owner decision D1) git-sdk-64 main at the official build (Nov 30, 2026, 14:14 UTC; the next commit
+        # adds the release's own packages), build-extra main before the build, MINGW-packages with tag=2.56.1.windows.2
+        # and pkgrel=1, and the official build's SOURCE_DATE_EPOCH (makepkg's start time, 2026-11-30 16:54:08 UTC: the
+        # official exes' TimeDateStamp and the docs' "Last updated" line).
+        with open(os.path.join(ROOT, "UPSTREAM.json"), encoding="utf-8") as f:
+            u = json.load(f)
+        self.assertEqual((u["gitSdk64"], u["buildExtra"], u["mingwPackages"], u["sourceDateEpoch"]),
+                         ("f68b4e1609a0e7e6e3d086949870ee931ed53320", "a648f79df5fca59d713df85a89a2620f62ee3ff3",
+                          "1263be20973d5739ce5bb8846dc5b0f57a772f85", 1796057648))
 
     def test_each_lane_uploads_its_sdk_package_list(self):
         text = self.read("build.yml")
@@ -213,8 +336,41 @@ class WorkflowTests(unittest.TestCase):
         block = step[step.index("path: |") + len("path: |"):step.index("if-no-files-found")]
         paths = [line.strip() for line in block.split("\n") if line.strip()]
         self.assertEqual(paths, ["out/MinGit-*-64-bit.zip", "out/source.tar.gz", "out/sdk-packages.txt"])
-        self.assertIn("unzip -q lanes/mingit-$lane/MinGit-*-64-bit.zip", text)
-        self.assertIn("cp lanes/mingit-patched-a/source.tar.gz", text)
+        self.assertIn("unzip -q lanes/mingit-$lane-unverified/MinGit-*-64-bit.zip", text)
+        self.assertIn("cp lanes/mingit-patched-a-unverified/source.tar.gz", text)
+
+    def test_lane_zips_are_named_unverified_and_kept_three_days(self):
+        # (rev 1.5, R14-A) only verify's release artifact has been checked
+        text = self.read("build.yml")
+        step = text[text.index("      - uses: actions/upload-artifact@"):]
+        step = step[:step.index("if-no-files-found")]
+        self.assertIn("          name: mingit-${{ matrix.lane }}-unverified\n          retention-days: 3\n", step)
+        self.assertEqual(text.count("retention-days:"), 1)
+
+    def test_release_waits_for_compare_official(self):
+        # (rev 1.5, R14-B) no tag or release unless compare-official passes
+        text = self.read("build.yml")
+        verify = text[text.index("\n  verify:\n"):text.index("\n  release:\n")]
+        order = ["name: The two patched lanes agree", "name: The unpatched lane equals the official MinGit",
+                 "python3 scripts/athena_mingit.py compare-official unpatched.zip official.zip\n",
+                 "name: Name the release zip and write pin.json", "name: release\n"]
+        self.assertEqual([verify.index(x) for x in order], sorted(verify.index(x) for x in order))
+        for loose in ("continue-on-error", "|| true", "if: always()", "if: failure()"):
+            self.assertNotIn(loose, text)
+        release = text[text.index("\n  release:\n"):]
+        self.assertIn("    if: github.ref_type == 'tag'\n    needs: verify\n", release)
+
+    def test_patched_lanes_rule_chain(self):
+        text = self.read("build.yml")
+        self.assertIn('''          if python3 scripts/athena_mingit.py compare patched-a.zip patched-b.zip; then
+            echo "rule: bit-for-bit"
+          elif python3 scripts/athena_mingit.py compare patched-a.zip patched-b.zip --zero-codeview-guid; then
+            echo "rule: equal after zeroing the CodeView RSDS GUID only (R2)"
+          else
+            python3 scripts/athena_mingit.py compare patched-a.zip patched-b.zip --zero-codeview-guid --normalize-pe
+            echo "rule: equal after zeroing the CodeView RSDS GUID and PE TimeDateStamp and CheckSum only (R2, R1)"
+          fi
+''', text)
 
 
 class CheckoutAndBuildScriptTests(unittest.TestCase):
@@ -267,6 +423,67 @@ class CheckoutAndBuildScriptTests(unittest.TestCase):
         self.assertEqual(rc, 5, err)
         self.assertIn("a patch has CR bytes", err)
         self.assertIn(name, err)
+
+    def test_build_script_stops_when_grep_fails(self):
+        # (rev 1.5, R14-C) grep exit 2 (here: no patch file at all) is not "no CR found"
+        import shutil
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo = os.path.join(tmp, "repo")
+        shutil.copytree(os.path.join(ROOT, "scripts"), os.path.join(repo, "scripts"))
+        os.makedirs(os.path.join(repo, "patches"))
+        rc, err = self.run_script(repo)
+        self.assertEqual(rc, 5, err)
+        self.assertTrue(err.rstrip().endswith("a patch has CR bytes (the checkout converted it) or grep failed (2)"), err)
+        self.assertNotIn("fake git", err)
+
+    def test_working_clone_keeps_lf_with_a_global_autocrlf_true(self):
+        # (rev 1.5, R14-C) the script's own clone line, run with core.autocrlf=true in the global config
+        import subprocess
+        import shutil
+        s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
+        line = 'git clone -q --shared --no-checkout --no-tags -c core.autocrlf=false "$mirror" "$src"\n'
+        self.assertEqual(s.count(line), 1)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        cfg = os.path.join(tmp, "gitconfig")
+        with open(cfg, "w") as f:
+            f.write("[core]\n\tautocrlf = true\n[user]\n\tname = t\n\temail = t@t\n")
+        env = dict(os.environ, GIT_CONFIG_GLOBAL=cfg, GIT_CONFIG_NOSYSTEM="1", HOME=tmp)
+        run = lambda cmd: subprocess.run(cmd, cwd=tmp, env=env, check=True, capture_output=True, shell=isinstance(cmd, str), executable="/bin/bash" if isinstance(cmd, str) else None)
+        run(["git", "init", "-q", "w"])
+        with open(os.path.join(tmp, "w", "a.txt"), "wb") as f:
+            f.write(b"one\ntwo\n")
+        run(["git", "-C", "w", "-c", "core.autocrlf=false", "add", "a.txt"])
+        run(["git", "-C", "w", "commit", "-q", "-m", "a"])
+        run(["git", "clone", "-q", "--bare", "w", "m.git"])
+        for name, cmd in (("src", line), ("ctl", line.replace(" -c core.autocrlf=false", ""))):
+            run('mirror=m.git; src=%s; %s git -C "$src" checkout -q --detach HEAD' % (name, cmd))
+            with open(os.path.join(tmp, name, "a.txt"), "rb") as f:
+                data = f.read()
+            self.assertEqual(data, b"one\ntwo\n" if name == "src" else b"one\r\ntwo\r\n", name)
+
+    def test_sdk_script_refuses_anything_but_two_full_commit_ids(self):
+        import subprocess
+        script = os.path.join(ROOT, "scripts", "ci", "setup-sdk.sh")
+        good = "f68b4e1609a0e7e6e3d086949870ee931ed53320"
+        for args, msg in (([good, good], "usage: setup-sdk.sh <git-sdk-64 commit> <build-extra commit> <output folder>"),
+                          (["main", good, "out"], "not a full commit id: main"),
+                          ([good, good[:39], "out"], "not a full commit id: " + good[:39]),
+                          ([good.upper(), good, "out"], "not a full commit id: " + good.upper())):
+            p = subprocess.run(["bash", script] + args, capture_output=True, text=True, timeout=60, env={"PATH": os.environ.get("PATH", "")})
+            self.assertEqual((p.returncode, p.stderr.strip()), (2, msg))
+
+    def test_sdk_script_builds_the_sdk_at_the_pinned_commit(self):
+        s = self.read(os.path.join("scripts", "ci", "setup-sdk.sh"))
+        for line in ('git -C "$tmp" fetch -q --filter=blob:none --depth=1 origin "$sdk_commit"\n',
+                     'test "$(git -C "$tmp" rev-parse HEAD)" = "$sdk_commit" || { echo "git-sdk-64 is not at $sdk_commit" >&2; exit 3; }\n',
+                     'test "$(git -C "$be" rev-parse HEAD)" = "$build_extra" || { echo "build-extra is not at $build_extra" >&2; exit 3; }\n',
+                     '  --out="$out" --sdk="$tmp" --head="$sdk_commit" build-installers\n',
+                     'want="$(git -C "$tmp" ls-tree --name-only "$sdk_commit:var/lib/pacman/local" | sort)"\n',
+                     'test -n "$want" && test "$want" = "$have" || { echo "the SDK\'s packages are not those of git-sdk-64 $sdk_commit" >&2; exit 3; }\n',
+                     '  printf \'%s\\n\' "$(cygpath -aw "$u/usr/bin/core_perl")" "$(cygpath -aw "$u/usr/bin")" "$(cygpath -aw "$u/ucrt64/bin")" >>"$GITHUB_PATH"\n'):
+            self.assertEqual(s.count(line), 1, line)
 
     def test_build_script_needs_every_pin_and_a_known_lane(self):
         rc, err = self.run_script(ROOT, drop="ATHENA_BUILD")

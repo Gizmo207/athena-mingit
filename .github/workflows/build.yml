@@ -1,5 +1,6 @@
-# Builds Athena's MinGit from the pinned inputs in UPSTREAM.json (US-22.P9, packet 155 rev 1.4). Binaries are built in
-# CI only (owner, Dec 15, 2026, Q2). A release is made only for a tag v<version>-athena.<n>.
+# Builds Athena's MinGit from the pinned inputs in UPSTREAM.json (US-22.P9, packet 155 rev 1.5). Binaries are built in
+# CI only (owner, Dec 15, 2026, Q2). A release is made only for a tag v<version>-athena.<n>, and only when verify passes,
+# compare-official included (release gate R14-B, owner Dec 16, 2026).
 name: build
 on:
   workflow_dispatch:
@@ -47,14 +48,16 @@ jobs:
           "GFW_COMMIT=$($u.gfwCommit)" >> $env:GITHUB_ENV
           "GFW_VERSION=$($u.version)" >> $env:GITHUB_ENV
           "ATHENA_BUILD=$($u.athenaBuild)" >> $env:GITHUB_ENV
+          "GIT_SDK_64=$($u.gitSdk64)" >> $env:GITHUB_ENV
           "BUILD_EXTRA=$($u.buildExtra)" >> $env:GITHUB_ENV
           "MINGW_PACKAGES=$($u.mingwPackages)" >> $env:GITHUB_ENV
           "SOURCE_DATE_EPOCH=$($u.sourceDateEpoch)" >> $env:GITHUB_ENV
-      - uses: git-for-windows/setup-git-for-windows-sdk@aed153d1258c311b680b81584a72a1a4807401f0 # v2.2.1
-        with:
-          flavor: build-installers
-          architecture: x86_64
-      - name: Record the SDK this lane got (the SDK is not pinned; see README)
+      # (rev 1.5, owner decision D1) The SDK at the pinned git-sdk-64 commit, the way setup-git-for-windows-sdk aed153d1
+      # makes it (that action has no revision input), in the folder Git for Windows' own build uses.
+      - name: Set up the Git for Windows SDK at the pinned git-sdk-64 commit
+        shell: bash
+        run: bash scripts/ci/setup-sdk.sh "$GIT_SDK_64" "$BUILD_EXTRA" D:/git-sdk-64-build-installers
+      - name: Record the SDK this lane got (git-sdk-64 pinned in UPSTREAM.json)
         shell: bash
         run: mkdir -p out && pacman -Q | sort > out/sdk-packages.txt && wc -l out/sdk-packages.txt && cat out/sdk-packages.txt
       - name: Build MinGit (${{ matrix.lane }})
@@ -65,10 +68,12 @@ jobs:
           kind=patched; test "$LANE" = unpatched && kind=unpatched
           bash scripts/ci/build-in-sdk.sh "$kind" out
       # Every path is under out/, so out/ is the artifact's root (upload-artifact uses the paths' least common
-      # ancestor) and verify finds lanes/mingit-<lane>/MinGit-*-64-bit.zip and source.tar.gz.
+      # ancestor) and verify finds lanes/mingit-<lane>-unverified/MinGit-*-64-bit.zip and source.tar.gz. (rev 1.5, R14-A)
+      # A lane's zip is not verified: kept 3 days and named -unverified; only verify's release artifact is checked.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mingit-${{ matrix.lane }}
+          name: mingit-${{ matrix.lane }}-unverified
+          retention-days: 3
           path: |
             out/MinGit-*-64-bit.zip
             out/source.tar.gz
@@ -91,7 +96,7 @@ jobs:
           set -eu
           for lane in patched-a patched-b unpatched; do
             mkdir -p "work/$lane"
-            unzip -q lanes/mingit-$lane/MinGit-*-64-bit.zip -d "work/$lane"
+            unzip -q lanes/mingit-$lane-unverified/MinGit-*-64-bit.zip -d "work/$lane"
             python3 scripts/athena_mingit.py strip "work/$lane"
             python3 scripts/athena_mingit.py zip "work/$lane" "$lane.zip"
           done
@@ -100,10 +105,13 @@ jobs:
         run: |
           if python3 scripts/athena_mingit.py compare patched-a.zip patched-b.zip; then
             echo "rule: bit-for-bit"
+          elif python3 scripts/athena_mingit.py compare patched-a.zip patched-b.zip --zero-codeview-guid; then
+            echo "rule: equal after zeroing the CodeView RSDS GUID only (R2)"
           else
-            python3 scripts/athena_mingit.py compare patched-a.zip patched-b.zip --normalize-pe
-            echo "rule: equal after zeroing PE TimeDateStamp and CheckSum only"
+            python3 scripts/athena_mingit.py compare patched-a.zip patched-b.zip --zero-codeview-guid --normalize-pe
+            echo "rule: equal after zeroing the CodeView RSDS GUID and PE TimeDateStamp and CheckSum only (R2, R1)"
           fi
+      # Release gate R14-B: this step must pass before the release zip is named and uploaded; nothing here may be skipped.
       - name: The unpatched lane equals the official MinGit
         run: |
           set -eu
@@ -126,7 +134,7 @@ jobs:
           tag="v$v-athena.$n"
           mkdir dist-release
           cp patched-a.zip "dist-release/$zip"
-          cp lanes/mingit-patched-a/source.tar.gz "dist-release/git-$v-athena.$n-source.tar.gz"
+          cp lanes/mingit-patched-a-unverified/source.tar.gz "dist-release/git-$v-athena.$n-source.tar.gz"
           python3 scripts/athena_mingit.py pin "dist-release/$zip" --version "$v" --build "$n" \
             --release-date "$(python3 -c "import json;print(json.load(open('UPSTREAM.json'))['upstreamReleaseDate'])")" \
             --floor "$(python3 -c "import json;print(json.load(open('UPSTREAM.json'))['securityFloor'])")" \

@@ -11,7 +11,8 @@
     "size": 52686313,
     "sha256": "e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28"
   },
-  "buildExtra": "5fa176298591e4cb075803245d29012dda6acaf3",
-  "mingwPackages": "4540b9c648c3920e9e9616848c84e283c47cad11",
-  "sourceDateEpoch": 1764460800
+  "gitSdk64": "f68b4e1609a0e7e6e3d086949870ee931ed53320",
+  "buildExtra": "a648f79df5fca59d713df85a89a2620f62ee3ff3",
+  "mingwPackages": "1263be20973d5739ce5bb8846dc5b0f57a772f85",
+  "sourceDateEpoch": 1796057648
 }

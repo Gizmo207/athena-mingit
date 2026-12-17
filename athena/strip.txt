@@ -11,3 +11,5 @@
 (^|/)docx-strip-pii\.exe$
 brotli
 ^mingw64/
+# Rev 1.5 (owner, Dec 16, 2026, R14-B): DLLs only git-credential-manager loads (its UI, MSAL and graphics).
+^ucrt64/bin/(libskiasharp|libharfbuzzsharp|msalruntime|av_libglesv2)\.dll$

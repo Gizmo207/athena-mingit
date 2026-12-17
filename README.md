@@ -8,7 +8,18 @@ and SHA-256 are compiled into Athena (`athena sandbox setup-git`), and checks ev
 ## What is pinned
 
 `UPSTREAM.json` holds every input: the Git for Windows tag (object and commit), the official MinGit zip (URL, size,
-SHA-256) used for the comparison lane, the build-extra and MINGW-packages commits, and SOURCE_DATE_EPOCH. The Git for Windows SDK itself is not pinned: `setup-git-for-windows-sdk` (pinned by commit) has no revision input and installs the SDK that Git for Windows publishes for the current git-sdk-64, so each lane records the SDK it got (package list) in its log and uploads `sdk-packages.txt` with its artifact `mingit-<lane>` (review R11-9). A changed SDK fails closed: the unpatched lane stops matching the official MinGit.
+SHA-256) used for the comparison lane, the git-sdk-64, build-extra and MINGW-packages commits, and SOURCE_DATE_EPOCH.
+Since rev 1.5 (owner decision D1) these are the inputs of the official v2.56.1.windows.2 build:
+- `gitSdk64` f68b4e16: git-sdk-64 `main` when Git for Windows built the release (Nov 30, 2026, 16:54 UTC). Every one of
+  the 61 packages in the official `etc/package-versions.txt` has that version there, except the git packages the build
+  makes itself. `scripts/ci/setup-sdk.sh` makes the build-installers SDK from it the way `setup-git-for-windows-sdk`
+  does (that action has no revision input) and checks the SDK's package database against the commit.
+- `buildExtra` a648f79d and `mingwPackages` 1263be20: build-extra `main` before the build, and the MINGW-packages commit
+  with `tag=2.56.1.windows.2` and `pkgrel=1` (the later git-wrapper changes are not in the release).
+- `sourceDateEpoch` 1796057648 (2026-11-30 16:54:08 UTC): makepkg's start time in the official build, which makepkg
+  exports as SOURCE_DATE_EPOCH when none is set; the official exes carry it as their PE TimeDateStamp and the HTML
+  docs as "Last updated".
+Each lane still records its SDK (package list) in its log and uploads `sdk-packages.txt` (review R11-9).
 Workflow actions are pinned by commit SHA.
 
 ## The patches (`patches/`)
@@ -51,11 +62,23 @@ Athena story US-22.P10. `etc/gitconfig` is replaced, byte for byte, by `athena/e
    installed except archimport, cvs, p4 and gitweb, as Git for Windows does. `.gitattributes` (`* -text`) keeps every file
    byte for byte on the Windows runners (the patches must stay LF).
 2. On Linux, each lane's MinGit zip is stripped and re-zipped deterministically (`scripts/athena_mingit.py`).
-3. `patched-a` and `patched-b` must be identical zips; if they are not, they must be equal after zeroing only the PE
-   TimeDateStamp and CheckSum fields, and the job says which rule passed.
-4. `unpatched` must equal the official MinGit zip after the same strip (PE rule as above).
-5. The release (tags `v<version>-athena.<n>` only) carries the zip, `pin.json` (the GitPin Athena compiles in),
+3. `patched-a` and `patched-b` must be identical zips; if they are not, they must be equal under rule R2, or R2 and
+   R1, and the job says which rule passed.
+4. `unpatched` must equal the official MinGit zip after the same strip, under rules R3, R2 and R1 only. This is the
+   release gate (R14-B): no release zip is named or uploaded unless it passes.
+5. The lane artifacts are named `mingit-<lane>-unverified` and kept 3 days (R14-A); only verify's `release` artifact
+   has been checked.
+6. The release (tags `v<version>-athena.<n>` only) carries the zip, `pin.json` (the GitPin Athena compiles in),
    `SHA256SUMS`, the patched source (`git archive`, for the GPL) and a build provenance attestation.
+
+The comparison rules (`scripts/athena_mingit.py`), the complete list:
+- R1 (design rule): PE files may differ in the COFF TimeDateStamp and the optional header CheckSum.
+- R2 (rev 1.5, Reviewer-gated): PE files may differ in the 16 GUID bytes of their CodeView RSDS records, found through
+  the debug directory. Git for Windows builds with cv2pdb (WITH_PDBS=1), which takes this GUID from the new PDB that
+  mspdb140.dll writes: a new random GUID in every build, the official one included. 'RSDS', the age and the PDB path
+  are still compared.
+- R3 (owner decision D1): an Authenticode signature (the certificate table at the end of the file, at most 7 bytes of
+  zero padding before it, and its data directory entry) is removed before comparing.
 
 `.github/workflows/watch.yml` checks every day for a newer Git for Windows release and opens an issue.
 

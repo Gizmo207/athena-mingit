@@ -8,13 +8,15 @@ Subcommands:
                                    attributes (a plain file, 0644), deflate level 9, no extra fields, no comment, no folders
   pin <zip> --version V --build N --release-date YYYY-MM-DD --floor V --url URL --source-url URL
                                    print the GitPin JSON Athena compiles in (every file's path, size, SHA-256)
-  compare <a.zip> <b.zip> [--normalize-pe]
+  compare <a.zip> <b.zip> [--zero-codeview-guid] [--normalize-pe]
                                    exit 0 when both zips hold the same files with the same bytes; with
-                                   --normalize-pe, PE files may differ only in the COFF TimeDateStamp and the
-                                   optional header CheckSum (design rule for a non-bit-for-bit first build)
+                                   --zero-codeview-guid, PE files may differ only in the 16 GUID bytes of their
+                                   CodeView RSDS records (rev 1.5; Reviewer-gated rule R2); with --normalize-pe, also
+                                   in the COFF TimeDateStamp and the optional header CheckSum (design rule R1)
   compare-official <unpatched.zip> <official.zip>
                                    exit 0 when an unpatched lane's zip equals the official MinGit after the same
-                                   strip (same file list; PE files equal after --normalize-pe rules)
+                                   strip: same file list, and every file equal after removing Authenticode
+                                   signatures (owner decision D1, rule R3) and applying R2 and R1 to PE files
 """
 import hashlib
 import json
@@ -138,7 +140,97 @@ def pe_normalized(b):
     return bytes(m)
 
 
-def compare(a, b, normalize):
+def pe_layout(b):
+    """(PE header offset, data directory offset, number of data directories, sections, end of the image data) of a
+    PE file, or None. Sections are (VirtualAddress, VirtualSize, PointerToRawData, SizeOfRawData). The end of the
+    image data is the end of the last section's raw data or of the COFF symbol and string tables, whichever is later."""
+    if len(b) < 0x40 or b[:2] != b"MZ":
+        return None
+    off = struct.unpack_from("<I", b, 0x3C)[0]
+    if off + 24 > len(b) or b[off:off + 4] != b"PE\0\0":
+        return None
+    nsec, = struct.unpack_from("<H", b, off + 6)
+    symptr, nsym = struct.unpack_from("<II", b, off + 12)
+    optsz, = struct.unpack_from("<H", b, off + 20)
+    opt = off + 24
+    if optsz < 2 or opt + optsz + 40 * nsec > len(b):
+        return None
+    magic, = struct.unpack_from("<H", b, opt)
+    dd = opt + (112 if magic == 0x20B else 96)
+    if dd > opt + optsz:
+        return None
+    ndd = min(struct.unpack_from("<I", b, dd - 4)[0], (opt + optsz - dd) // 8)
+    secs = [struct.unpack_from("<IIII", b, opt + optsz + 40 * i + 8) for i in range(nsec)]
+    secs = [(va, vsz, raw, rsz) for vsz, va, rsz, raw in secs]
+    end = max([raw + rsz for va, vsz, raw, rsz in secs if rsz] + [opt + optsz + 40 * nsec])
+    if symptr:
+        strtab = symptr + 18 * nsym
+        if strtab + 4 > len(b):
+            raise ValueError("COFF symbol table past the end of the file")
+        end = max(end, strtab + struct.unpack_from("<I", b, strtab)[0])
+    return off, dd, ndd, secs, end
+
+
+def authenticode_stripped(b):
+    """Rule R3 (owner decision D1, rev 1.5): remove an Authenticode signature. The certificate table (data directory
+    4) must be the last thing in the file, start on an 8-byte boundary and hold exactly one WIN_CERTIFICATE (revision
+    2.0, PKCS#7 signed data). The table and the zero padding (at most 7 bytes) the signer put between the image data
+    and the table are cut off, and directory entry 4 is zeroed. Any other layout raises ValueError. A file without a
+    signature comes back unchanged."""
+    pe = pe_layout(b)
+    if pe is None:
+        return b
+    off, dd, ndd, secs, end = pe
+    if ndd <= 4:
+        return b
+    coff, csize = struct.unpack_from("<II", b, dd + 32)
+    if coff == 0 and csize == 0:
+        return b
+    if coff % 8 or csize < 8 or coff + csize != len(b):
+        raise ValueError("the certificate table is not the 8-aligned end of the file")
+    length, rev, ctype = struct.unpack_from("<IHH", b, coff)
+    if length != csize or rev != 0x0200 or ctype != 2:
+        raise ValueError("the certificate table is not exactly one WIN_CERTIFICATE 2.0 PKCS#7 entry")
+    pad = coff - end
+    if not 0 <= pad < 8 or b[end:coff] != b"\0" * pad:
+        raise ValueError("unexpected bytes between the image data and the certificate table")
+    m = bytearray(b[:end])
+    struct.pack_into("<II", m, dd + 32, 0, 0)
+    return bytes(m)
+
+
+def codeview_guid_zeroed(b):
+    """Rule R2 (rev 1.5, Reviewer-gated): zero the 16 GUID bytes of every CodeView RSDS record, found through the
+    debug directory (data directory 6, entries of type 2, IMAGE_DEBUG_TYPE_CODEVIEW). cv2pdb (Git for Windows builds
+    with WITH_PDBS=1) takes this GUID from the new PDB that mspdb140.dll writes, a fresh GUID for every build. The
+    signature 'RSDS', the age and the PDB path stay compared. Anything that does not parse raises ValueError."""
+    pe = pe_layout(b)
+    if pe is None:
+        return b
+    off, dd, ndd, secs, end = pe
+    if ndd <= 6:
+        return b
+    rva, size = struct.unpack_from("<II", b, dd + 48)
+    if rva == 0 and size == 0:
+        return b
+    if size == 0 or size % 28:
+        raise ValueError("the debug directory size is not a multiple of 28")
+    at = [raw + rva - va for va, vsz, raw, rsz in secs if va <= rva and rva + size <= va + min(vsz or rsz, rsz)]
+    if len(at) != 1 or at[0] + size > len(b):
+        raise ValueError("the debug directory is not inside exactly one section")
+    m = bytearray(b)
+    for i in range(size // 28):
+        e = at[0] + 28 * i
+        dtype, dsize, rawva, draw = struct.unpack_from("<IIII", b, e + 12)
+        if dtype != 2:
+            continue
+        if dsize < 24 or draw + dsize > len(b) or b[draw:draw + 4] != b"RSDS":
+            raise ValueError("a CodeView debug entry is not an RSDS record")
+        m[draw + 4:draw + 20] = b"\0" * 16
+    return bytes(m)
+
+
+def compare(a, b, normalize, zero_guid=False):
     fa, fb = zip_files(a), zip_files(b)
     problems = []
     for p in sorted(set(fa) | set(fb)):
@@ -146,6 +238,12 @@ def compare(a, b, normalize):
             problems.append("only in %s: %s" % (a if p in fa else b, p))
             continue
         x, y = fa[p], fb[p]
+        try:
+            if zero_guid:
+                x, y = codeview_guid_zeroed(x), codeview_guid_zeroed(y)
+        except ValueError as e:
+            problems.append("cannot apply the CodeView rule to %s: %s" % (p, e))
+            continue
         if normalize:
             x, y = pe_normalized(x), pe_normalized(y)
         if x != y:
@@ -153,11 +251,11 @@ def compare(a, b, normalize):
     return problems
 
 
-def cmd_compare(a, b, normalize):
-    if not normalize and sha256(open(a, "rb").read()) == sha256(open(b, "rb").read()):
+def cmd_compare(a, b, normalize, zero_guid=False):
+    if not normalize and not zero_guid and sha256(open(a, "rb").read()) == sha256(open(b, "rb").read()):
         print("identical zips: " + sha256(open(a, "rb").read()))
         return 0
-    problems = compare(a, b, normalize)
+    problems = compare(a, b, normalize, zero_guid)
     for p in problems:
         print(p)
     print("%d difference(s)" % len(problems))
@@ -170,13 +268,23 @@ def cmd_compare_official(unpatched, official):
     fu = zip_files(unpatched)
     fo["etc/gitconfig"] = fu.get("etc/gitconfig", b"")
     problems = []
+    signed = 0
     for p in sorted(set(fo) | set(fu)):
         if p not in fo or p not in fu:
             problems.append("only in %s: %s" % ("unpatched" if p in fu else "official", p))
-        elif pe_normalized(fo[p]) != pe_normalized(fu[p]):
+            continue
+        try:
+            x, y = authenticode_stripped(fo[p]), authenticode_stripped(fu[p])
+            signed += (x != fo[p]) + (y != fu[p])
+            x, y = codeview_guid_zeroed(x), codeview_guid_zeroed(y)
+        except ValueError as e:
+            problems.append("cannot apply rule R3 or R2 to %s: %s" % (p, e))
+            continue
+        if pe_normalized(x) != pe_normalized(y):
             problems.append("differs: " + p)
     for p in problems:
         print(p)
+    print("Authenticode signatures removed: %d" % signed)
     print("%d difference(s) between the unpatched build and the official MinGit" % len(problems))
     return 1 if problems else 0
 
@@ -192,8 +300,10 @@ def main(argv):
         if sorted(a) != sorted(keys):
             raise SystemExit("pin needs " + " ".join(keys))
         return cmd_pin(argv[1], a) or 0
-    if len(argv) in (3, 4) and argv[0] == "compare":
-        return cmd_compare(argv[1], argv[2], argv[3:] == ["--normalize-pe"])
+    flags = argv[3:]
+    if len(argv) >= 3 and argv[0] == "compare" and len(set(flags)) == len(flags) and \
+            set(flags) <= {"--normalize-pe", "--zero-codeview-guid"}:
+        return cmd_compare(argv[1], argv[2], "--normalize-pe" in flags, "--zero-codeview-guid" in flags)
     if len(argv) == 3 and argv[0] == "compare-official":
         return cmd_compare_official(argv[1], argv[2])
     print(__doc__)
