@@ -502,7 +502,8 @@ class CheckoutAndBuildScriptTests(unittest.TestCase):
         s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
         line = "export CARGO_HOME='D:\\a\\git-for-windows-automation\\git-for-windows-automation\\home\\.cargo'\n"
         self.assertEqual(s.count(line), 1)
-        self.assertEqual(s.count("CARGO_HOME"), 2)
+        self.assertEqual(s.count("CARGO_HOME"), 4)  # (rev 1.7) and the log line, once in its text and once as its value
+        self.assertEqual(s.count('echo "build-in-sdk: CARGO_HOME=$CARGO_HOME"\n'), 1)
         self.assertLess(s.index(line), s.index("please.sh build-mingw-w64-git"))
         self.assertLess(s.index("set -euo pipefail"), s.index(line))
 
@@ -559,6 +560,149 @@ class CheckoutAndBuildScriptTests(unittest.TestCase):
         self.assertIn("*.sig|*-git-archimport-*|*-git-cvs-*|*-git-p4-*|*-gitweb-*) ;;", s)
         self.assertIn('--mingit "${pkgs[@]}"', s)
 
+    # (rev 1.7) run 49958819851: every lane built "<version>.dirty"
+
+    def script_lines(self, *starts):
+        s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
+        out = []
+        for st in starts:
+            hits = [x for x in s.split("\n") if x.startswith(st)]
+            self.assertEqual(len(hits), 1, st)
+            out.append(hits[0])
+        return out
+
+    def test_index_is_written_again_in_a_later_second_like_the_official_reset(self):
+        s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
+        wait = 't0="$(date +%s)"; while test "$(date +%s)" -le "$t0"; do sleep 0.2; done\n'
+        reset = 'git -C "$src" reset -q --hard HEAD\n'
+        self.assertEqual(s.count(wait), 1)
+        self.assertEqual(s.count(reset), 1)
+        self.assertEqual([x for x in s.split("\n") if " reset " in x and not x.startswith("#")], [reset.rstrip("\n")])
+        self.assertEqual(s.index(wait) + len(wait), s.index(reset))
+        # after everything that writes the working tree (checkout, git am, the tag) and before every check and please.sh
+        self.assertLess(s.index('git -C "$src" checkout -q --detach "$GFW_COMMIT"'), s.index(wait))
+        self.assertLess(s.index('--committer-date-is-author-date "$repo"/patches/*.patch'), s.index(wait))
+        self.assertLess(s.index('tag -a -m "Athena MinGit $want" "$want" HEAD\nfi\n'), s.index(wait))
+        self.assertLess(s.index(reset), s.index('describe="$(GIT_CONFIG_PARAMETERS="$gcp" git -C "$src" describe --dirty'))
+        self.assertLess(s.index(reset), s.index("for-each-ref --points-at=HEAD"))
+        self.assertLess(s.index(reset), s.index("please.sh build-mingw-w64-git"))
+
+    def make_racy_crlf_clone(self, tmp):
+        import subprocess
+        env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", HOME=tmp, GIT_CONFIG_GLOBAL=os.path.join(tmp, "gitconfig"))
+        with open(env["GIT_CONFIG_GLOBAL"], "w") as f:
+            f.write("[user]\n\tname = t\n\temail = t@t\n")
+        run = lambda cmd: subprocess.run(cmd, cwd=tmp, env=env, check=True, capture_output=True, text=True,
+                                         shell=isinstance(cmd, str), executable="/bin/bash" if isinstance(cmd, str) else None)
+        run(["git", "init", "-q", "w"])
+        for i in range(20):
+            with open(os.path.join(tmp, "w", "f%d.txt" % i), "wb") as f:
+                f.write(b"one\ntwo\n")
+        run(["git", "-C", "w", "-c", "core.autocrlf=false", "add", "."])
+        run(["git", "-C", "w", "commit", "-q", "-m", "a"])
+        run(["git", "-C", "w", "tag", "-a", "-m", "v", "v1.0"])
+        run(["git", "clone", "-q", "--bare", "w", "m.git"])
+        clone, = self.script_lines('git clone -q --shared --no-checkout --no-tags -c core.autocrlf=true "$mirror" "$src"')
+        run('mirror=m.git; src=src; %s; git -C src fetch -q origin refs/tags/v1.0:refs/tags/v1.0; git -C src checkout -q --detach v1.0' % clone)
+        # as on Windows (whole-second file times): the index's mtime is the newest file's second, so the files are racy
+        newest = max(int(os.stat(os.path.join(tmp, "src", "f%d.txt" % i)).st_mtime) for i in range(20))
+        os.utime(os.path.join(tmp, "src", ".git", "index"), (newest, newest))
+        return run
+
+    def pkgbuild_gcp(self, tmp, lines):
+        import subprocess
+        os.makedirs(os.path.join(tmp, "pkg"), exist_ok=True)
+        with open(os.path.join(tmp, "pkg", "PKGBUILD"), "w") as f:
+            f.write("pkgname=x\n" + "".join(x + "\n" for x in lines) + "sha256sums=()\n")
+        code = "\n".join(self.script_lines("test \"$(grep -c '^export GIT_CONFIG_PARAMETERS='", 'gcp="$(grep ', 'case "$gcp" in'))
+        return subprocess.run(["bash", "-c", "set -euo pipefail; pkg=pkg\n" + code + '\nprintf "%s" "$gcp"'], cwd=tmp,
+                              capture_output=True, text=True, timeout=60)
+
+    # the pinned PKGBUILD's line (MINGW-packages 1263be20, mingw-w64-git/PKGBUILD line 62)
+    PKGBUILD_GCP = "export GIT_CONFIG_PARAMETERS=\"${GIT_CONFIG_PARAMETERS:+$GIT_CONFIG_PARAMETERS }'core.autocrlf=false' 'core.eol=lf'\""
+
+    def test_git_config_parameters_come_from_the_pinned_pkgbuild_line(self):
+        import shutil
+        for lines, rc, out, err in (([self.PKGBUILD_GCP], 0, "'core.autocrlf=false' 'core.eol=lf'", ""),
+                                    ([self.PKGBUILD_GCP, self.PKGBUILD_GCP], 3, "", "expected one GIT_CONFIG_PARAMETERS line in the PKGBUILD"),
+                                    ([], 3, "", "expected one GIT_CONFIG_PARAMETERS line in the PKGBUILD"),
+                                    (['export GIT_CONFIG_PARAMETERS="core.autocrlf=false"'], 3, "", "cannot read the PKGBUILD's GIT_CONFIG_PARAMETERS")):
+            tmp = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, tmp, True)
+            p = self.pkgbuild_gcp(tmp, lines)
+            self.assertEqual((p.returncode, p.stdout, p.stderr.strip()), (rc, out, err), lines)
+
+    def test_racy_crlf_clone_is_dirty_under_the_pkgbuild_config_until_the_index_is_rewritten(self):
+        import shutil
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        run = self.make_racy_crlf_clone(tmp)
+        gcp = self.pkgbuild_gcp(tmp, [self.PKGBUILD_GCP]).stdout
+        describe = lambda: run(["env", "GIT_CONFIG_PARAMETERS=" + gcp, "git", "-C", "src", "describe", "--dirty", "--match=v[0-9]*"]).stdout.strip()
+        status = lambda: run(["env", "GIT_OPTIONAL_LOCKS=0", "GIT_CONFIG_PARAMETERS=" + gcp, "git", "-C", "src", "status", "--porcelain"]).stdout
+        self.assertEqual(len(status().split("\n")) - 1, 20)  # the control: racy CRLF files under the PKGBUILD's config
+        wait, reset = self.script_lines('t0="$(date +%s)"', 'git -C "$src" reset -q --hard HEAD')
+        run("src=src; " + wait + "\n" + reset)
+        self.assertEqual(status(), "")
+        self.assertEqual(describe(), "v1.0")
+        for i in range(20):
+            with open(os.path.join(tmp, "src", "f%d.txt" % i), "rb") as f:
+                self.assertEqual(f.read(), b"one\r\ntwo\r\n")
+
+    def test_racy_crlf_clone_without_the_rewrite_says_dirty(self):
+        import shutil
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        run = self.make_racy_crlf_clone(tmp)
+        gcp = self.pkgbuild_gcp(tmp, [self.PKGBUILD_GCP]).stdout
+        out = run(["env", "GIT_CONFIG_PARAMETERS=" + gcp, "git", "-C", "src", "describe", "--dirty", "--match=v[0-9]*"]).stdout.strip()
+        self.assertEqual(out, "v1.0-dirty")
+
+    def test_build_logs_the_version_inputs_and_stops_on_a_dirty_unpatched_tree(self):
+        s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
+        for line in ('manifest="$src/compat/win32/git.manifest"\n',
+                     'echo "build-in-sdk: CARGO_HOME=$CARGO_HOME"\n',
+                     'echo "build-in-sdk: compat/win32/git.manifest: $(grep -c $\'\\r$\' "$manifest") of $(wc -l <"$manifest") lines end in CRLF"\n',
+                     'porcelain="$(GIT_OPTIONAL_LOCKS=0 GIT_CONFIG_PARAMETERS="$gcp" git -C "$src" status --porcelain | wc -l)"\n',
+                     'describe="$(GIT_CONFIG_PARAMETERS="$gcp" git -C "$src" describe --dirty --match=\'v[0-9]*\')"\n',
+                     'echo "build-in-sdk: with GIT_CONFIG_PARAMETERS=$gcp: git status --porcelain: $porcelain lines; git describe --dirty: $describe"\n',
+                     'if test "$describe" != "$want"; then\n'
+                     '  echo "git describe --dirty is $describe, not $want: the build would not carry the expected version" >&2; exit 6\n'
+                     'fi\n'):
+            self.assertEqual(s.count(line), 1, line)
+        self.assertLess(s.index("porcelain=\"$("), s.index("describe=\"$("))  # status first, and it takes no lock
+        self.assertLess(s.index("exit 6"), s.index("please.sh build-mingw-w64-git"))
+
+    def test_the_dirty_gate_stops_every_lane(self):
+        # (rev 1.7, Architect ruling Dec 16 2026) the patched lanes stop on a dirty describe too: the patched build ships
+        import subprocess
+        s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
+        a = s.index('if test "$describe" != "$want"; then\n')
+        gate = s[a:s.index("fi\n", a) + 3]
+        self.assertNotIn("lane", gate)
+        for lane, describe, rc in (("unpatched", "v1-dirty", 6), ("unpatched", "v1", 0),
+                                   ("patched", "v1.athena.1-dirty", 6), ("patched", "v1", 6), ("patched", "v1.athena.1", 0)):
+            want = "v1.athena.1" if lane == "patched" else "v1"
+            p = subprocess.run(["bash", "-c", 'lane=%s; describe=%s; want=%s\n%secho passed' % (lane, describe, want, gate)],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, rc, (lane, describe, p.stderr))
+
+    def test_a_dirty_patched_tree_stops_the_build_before_please_sh(self):
+        # (rev 1.7, Architect ruling Dec 16 2026) the patched lane's describe is compared with its own tag
+        # (v<version>.athena.<build>); a -dirty or a wrong tag stops the lane with exit 6, before please.sh
+        import subprocess
+        s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
+        self.assertIn('want="v$GFW_VERSION.athena.$ATHENA_BUILD"\n', s)
+        self.assertLess(s.index('want="v$GFW_VERSION.athena.$ATHENA_BUILD"\n'), s.index('if test "$describe" != "$want"; then\n'))
+        self.assertLess(s.index("exit 6"), s.index("please.sh build-mingw-w64-git"))
+        a = s.index('if test "$describe" != "$want"; then\n')
+        gate = s[a:s.index("fi\n", a) + 3]
+        for describe, rc in (("v2.56.1.windows.2.athena.1-dirty", 6), ("v2.56.1.windows.2", 6), ("v2.56.1.windows.2.athena.1", 0)):
+            p = subprocess.run(["bash", "-c", 'lane=patched; describe=%s; want=v2.56.1.windows.2.athena.1\n%secho passed' % (describe, gate)],
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(p.returncode, rc, (describe, p.stderr))
+            if rc:
+                self.assertIn("git describe --dirty is %s, not v2.56.1.windows.2.athena.1" % describe, p.stderr)
 
 if __name__ == "__main__":
     unittest.main()

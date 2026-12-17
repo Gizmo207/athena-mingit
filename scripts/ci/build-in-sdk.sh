@@ -71,6 +71,28 @@ if test "$lane" = patched; then
   GIT_COMMITTER_NAME="athena-mingit" GIT_COMMITTER_EMAIL="athena-mingit@athena.local" \
     GIT_COMMITTER_DATE="@$SOURCE_DATE_EPOCH +0000" git -C "$src" tag -a -m "Athena MinGit $want" "$want" HEAD
 fi
+# (rev 1.7) Run 49958819851 built 2.56.1.windows.2.dirty (and 0.21.GITGUI-dirty): makepkg runs git under the PKGBUILD's
+# GIT_CONFIG_PARAMETERS (core.autocrlf off, core.eol lf), and Git for Windows compares whole seconds (no USE_NSEC), so
+# a file written in the same second as the index is "racy" and git compares its content: a CRLF file against its LF
+# blob, with no conversion, is "modified". The official build's index is written again by a later command (git reset
+# --hard, in its own workflow step after the clone and a fetch). The same here: wait for the next second, then
+# git reset --hard HEAD under the clone's own core.autocrlf=true; the content is clean, so it rewrites only the index.
+t0="$(date +%s)"; while test "$(date +%s)" -le "$t0"; do sleep 0.2; done
+git -C "$src" reset -q --hard HEAD
+# What GIT-VERSION-GEN will see: the PKGBUILD's own GIT_CONFIG_PARAMETERS value, read from the pinned PKGBUILD.
+test "$(grep -c '^export GIT_CONFIG_PARAMETERS=' "$pkg/PKGBUILD")" = 1 || { echo "expected one GIT_CONFIG_PARAMETERS line in the PKGBUILD" >&2; exit 3; }
+gcp="$(grep '^export GIT_CONFIG_PARAMETERS=' "$pkg/PKGBUILD")"; gcp="${gcp#*\}}"; gcp="${gcp%\"}"
+case "$gcp" in "'"*"'") ;; *) echo "cannot read the PKGBUILD's GIT_CONFIG_PARAMETERS" >&2; exit 3 ;; esac
+manifest="$src/compat/win32/git.manifest"
+echo "build-in-sdk: CARGO_HOME=$CARGO_HOME"
+echo "build-in-sdk: compat/win32/git.manifest: $(grep -c $'\r$' "$manifest") of $(wc -l <"$manifest") lines end in CRLF"
+porcelain="$(GIT_OPTIONAL_LOCKS=0 GIT_CONFIG_PARAMETERS="$gcp" git -C "$src" status --porcelain | wc -l)"
+describe="$(GIT_CONFIG_PARAMETERS="$gcp" git -C "$src" describe --dirty --match='v[0-9]*')"
+echo "build-in-sdk: with GIT_CONFIG_PARAMETERS=$gcp: git status --porcelain: $porcelain lines; git describe --dirty: $describe"
+# Every lane (Architect ruling, Dec 16 2026): the patched build ships, and it must not carry a -dirty version either.
+if test "$describe" != "$want"; then
+  echo "git describe --dirty is $describe, not $want: the build would not carry the expected version" >&2; exit 6
+fi
 test "$(git -C "$src" for-each-ref --points-at=HEAD --format='%(refname:short)' 'refs/tags/v[0-9]*')" = "$want" ||
   { echo "the v* tag at HEAD is not exactly $want" >&2; exit 3; }
 test "$(git -C "$src" describe --match='v[0-9]*' HEAD)" = "$want" || { echo "git describe is not $want" >&2; exit 3; }
