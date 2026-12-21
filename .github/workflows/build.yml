@@ -22,11 +22,18 @@ jobs:
           persist-credentials: false
       - name: Unit tests of the release tooling
         run: python3 -m unittest discover -s tests -v
-      - name: Patch size cap (300 changed lines)
+      - name: Patch size cap (0001 + 0002 at most 300 changed lines)
         run: |
-          n=$(cat patches/*.patch | grep -E '^[+-]' | grep -vE '^(\+\+\+|---)' | wc -l)
-          echo "patch lines changed: $n"
+          n=$(cat patches/0001-*.patch patches/0002-*.patch | grep -E '^[+-]' | grep -vE '^(\+\+\+|---)' | wc -l)
+          echo "patch lines changed (0001 + 0002): $n"
           test "$n" -le 300
+      # A16 (r1.9b): patch 0003 has its own cap.
+      - name: Patch size cap (0003 at most 150 changed lines)
+        run: |
+          n=$(cat patches/0003-*.patch | grep -E '^[+-]' | grep -vE '^(\+\+\+|---)' | wc -l)
+          echo "patch lines changed (0003): $n"
+          test "$n" -le 150
+          test "$(ls patches/*.patch | wc -l)" = 3
   mingit:
     needs: unit
     strategy:
@@ -67,6 +74,17 @@ jobs:
         run: |
           kind=patched; test "$LANE" = unpatched && kind=unpatched
           bash scripts/ci/build-in-sdk.sh "$kind" out
+      # Decision 2 (r1.9b): Git for Windows' path and ceiling tests on the patched build, outside an AppContainer,
+      # right after makepkg-mingw, in the patched-a lane only.
+      - name: Git for Windows t0060-path-utils and t1504-ceiling-dirs (patched-a, outside an AppContainer)
+        if: matrix.lane == 'patched-a'
+        shell: bash
+        run: |
+          set -eu
+          src=/usr/src/MINGW-packages/mingw-w64-git/src/git
+          test -x "$src/git.exe" || { echo "no built git.exe in $src" >&2; exit 1; }
+          (cd "$src/t" && ./t0060-path-utils.sh && ./t1504-ceiling-dirs.sh)
+          echo "t0060 and t1504 passed on the patched build"
       # Every path is under out/, so out/ is the artifact's root (upload-artifact uses the paths' least common
       # ancestor) and verify finds lanes/mingit-<lane>-unverified/MinGit-*-64-bit.zip and source.tar.gz. (rev 1.5, R14-A)
       # A lane's zip is not verified: kept 3 days and named -unverified; only verify's release artifact is checked.
@@ -120,6 +138,11 @@ jobs:
           curl -fsSL --proto '=https' -o official.zip "$url"
           echo "$want  official.zip" | sha256sum -c -
           python3 scripts/athena_mingit.py compare-official unpatched.zip official.zip
+      # A13 (r1.9b): information only. 0003 changes git.exe, so athena.2 is not expected to equal athena.1's 6e71fda4.
+      - name: Record the stripped patched-a sha256 (A13, not a gate)
+        run: |
+          echo "patched-a.zip sha256: $(sha256sum patched-a.zip | cut -d' ' -f1)"
+          echo "for reference only: athena.1's stripped zip sha256 starts with 6e71fda4; patch 0003 changes git.exe, so no match is expected or checked"
       - name: Name the release zip and write pin.json
         id: pin
         env:
@@ -148,9 +171,54 @@ jobs:
           name: release
           path: dist-release/
           if-no-files-found: error
+  # A18 (r1.9b): the proof on windows-2025 as a standard user, with the self-contained AppContainer launcher
+  # (tools/acprobe, proof mode). The release waits for it.
+  proof:
+    needs: verify
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: release
+      - name: Build the AppContainer launcher (MSVC /W4 /WX)
+        shell: pwsh
+        run: pwsh -NoProfile -File tools/acprobe/build.ps1 -Out "$env:RUNNER_TEMP\acproof\bin"
+      - name: Unpack the patched MinGit and the pinned athena.1 control
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'acproof'
+          $zip = Get-ChildItem -Path release -Filter 'MinGit-*-64-bit.zip'
+          if (@($zip).Count -ne 1) { throw 'expected one release zip' }
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath (Join-Path $root 'patched')
+          $url = 'https://github.com/Gizmo207/athena-mingit/releases/download/v2.56.1.windows.2-athena.1/MinGit-2.56.1.2-athena.1-64-bit.zip'
+          $ctl = Join-Path $root 'athena1.zip'
+          Invoke-WebRequest -Uri $url -OutFile $ctl
+          $h = (Get-FileHash -Algorithm SHA256 $ctl).Hash.ToLowerInvariant()
+          Write-Host "athena.1 zip sha256 $h"
+          if ($h -ne '9f058f66dead5fb24f69fd068a691cdfa170efc5dd902cf57c62c9e6c79b0198') { throw 'the athena.1 control zip does not match its pinned sha256' }
+          Expand-Archive -LiteralPath $ctl -DestinationPath (Join-Path $root 'control')
+          New-Item -ItemType Directory -Force -Path (Join-Path $root 'reports') | Out-Null
+      - name: Proof assertions 1-9 and 10a as a standard user
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'acproof'
+          pwsh -NoProfile -File tools/acprobe/run-proof-as-std.ps1 -Root $root -Report (Join-Path $root 'reports\proof.txt')
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: proof-report
+          retention-days: 7
+          path: ${{ runner.temp }}\acproof\reports\
+          if-no-files-found: error
   release:
     if: github.ref_type == 'tag'
-    needs: verify
+    needs: [verify, proof]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -169,4 +237,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REF_NAME: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
-        run: gh release create "$REF_NAME" dist-release/* -R "$REPO" --title "$REF_NAME" --notes "Athena MinGit $REF_NAME. Verify with SHA256SUMS and gh attestation verify."
+        # A9 (r1.9b): immutable releases are on, so the release is created as a draft, every asset is uploaded to the
+        # draft, and only then is it published. A8: the notes carry the source offer.
+        run: |
+          set -eu
+          gh release create "$REF_NAME" -R "$REPO" --draft --title "$REF_NAME" --notes "Athena MinGit $REF_NAME. Verify with SHA256SUMS and gh attestation verify.
+
+          Source offer: Athena's git is Git for Windows 2.56.1.windows.2 with Athena's patches (GPLv2, modified). Its complete corresponding source, the patch series and the build inputs are published at https://github.com/Gizmo207/athena-mingit."
+          gh release upload "$REF_NAME" dist-release/* -R "$REPO"
+          gh release edit "$REF_NAME" -R "$REPO" --draft=false

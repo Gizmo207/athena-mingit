@@ -375,7 +375,7 @@ class WorkflowTests(unittest.TestCase):
         step = text[text.index("      - uses: actions/upload-artifact@"):]
         step = step[:step.index("if-no-files-found")]
         self.assertIn("          name: mingit-${{ matrix.lane }}-unverified\n          retention-days: 3\n", step)
-        self.assertEqual(text.count("retention-days:"), 1)
+        self.assertEqual(text.count("retention-days:"), 2)  # +1: the r1.9b proof report
 
     def test_release_waits_for_compare_official(self):
         # (rev 1.5, R14-B) no tag or release unless compare-official passes
@@ -388,7 +388,7 @@ class WorkflowTests(unittest.TestCase):
         for loose in ("continue-on-error", "|| true", "if: always()", "if: failure()"):
             self.assertNotIn(loose, text)
         release = text[text.index("\n  release:\n"):]
-        self.assertIn("    if: github.ref_type == 'tag'\n    needs: verify\n", release)
+        self.assertIn("    if: github.ref_type == 'tag'\n    needs: [verify, proof]\n", release)  # r1.9b: the release waits for the proof
 
     def test_patched_lanes_rule_chain(self):
         text = self.read("build.yml")
@@ -562,6 +562,13 @@ class CheckoutAndBuildScriptTests(unittest.TestCase):
 
     # (rev 1.7) run 49958819851: every lane built "<version>.dirty"
 
+    def wait_lines(self):
+        # (r1.9b, A5) the lag-robust wait: from its first line to the line before the index rewrite
+        s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
+        a = s.index("newest=0\n")
+        b = s.index('git -C "$src" reset -q --hard HEAD\n')
+        return [s[a:b].rstrip("\n"), 'git -C "$src" reset -q --hard HEAD']
+
     def script_lines(self, *starts):
         s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
         out = []
@@ -573,8 +580,8 @@ class CheckoutAndBuildScriptTests(unittest.TestCase):
 
     def test_index_is_written_again_in_a_later_second_like_the_official_reset(self):
         s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
-        wait = 't0="$(date +%s)"; while test "$(date +%s)" -le "$t0"; do sleep 0.2; done\n'
         reset = 'git -C "$src" reset -q --hard HEAD\n'
+        wait = self.wait_lines()[0] + '\n'
         self.assertEqual(s.count(wait), 1)
         self.assertEqual(s.count(reset), 1)
         self.assertEqual([x for x in s.split("\n") if " reset " in x and not x.startswith("#")], [reset.rstrip("\n")])
@@ -641,7 +648,7 @@ class CheckoutAndBuildScriptTests(unittest.TestCase):
         describe = lambda: run(["env", "GIT_CONFIG_PARAMETERS=" + gcp, "git", "-C", "src", "describe", "--dirty", "--match=v[0-9]*"]).stdout.strip()
         status = lambda: run(["env", "GIT_OPTIONAL_LOCKS=0", "GIT_CONFIG_PARAMETERS=" + gcp, "git", "-C", "src", "status", "--porcelain"]).stdout
         self.assertEqual(len(status().split("\n")) - 1, 20)  # the control: racy CRLF files under the PKGBUILD's config
-        wait, reset = self.script_lines('t0="$(date +%s)"', 'git -C "$src" reset -q --hard HEAD')
+        wait, reset = self.wait_lines()
         run("src=src; " + wait + "\n" + reset)
         self.assertEqual(status(), "")
         self.assertEqual(describe(), "v1.0")
@@ -691,7 +698,7 @@ class CheckoutAndBuildScriptTests(unittest.TestCase):
         self.assertEqual(s.count("env -u "), 1)
         self.assertEqual(s.count(self.CONF_LINES), 1)
         self.assertEqual(s.index(self.CONF_LINES) + len(self.CONF_LINES), s.index(self.BUILD_LINE))
-        self.assertEqual(s.count("/etc/makepkg_mingw.conf.d"), 3)
+        self.assertEqual(s.count("/etc/makepkg_mingw.conf.d"), 4)  # +1: the r1.9b A3 log line
         self.assertEqual(s.count("export SOURCE_DATE_EPOCH\n"), 1)
         self.assertLess(s.index("export SOURCE_DATE_EPOCH\n"), s.index('GIT_COMMITTER_DATE="@$SOURCE_DATE_EPOCH +0000"'))
 
@@ -726,7 +733,7 @@ class CheckoutAndBuildScriptTests(unittest.TestCase):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         run = self.make_racy_crlf_clone(tmp)
-        wait, reset = self.script_lines('t0="$(date +%s)"', 'git -C "$src" reset -q --hard HEAD')
+        wait, reset = self.wait_lines()
         run("src=src; " + wait + "\n" + reset)
         with open(os.path.join(tmp, "please.sh"), "w") as f:
             f.write(self.FAKE_MAKEPKG)
@@ -770,7 +777,7 @@ class CheckoutAndBuildScriptTests(unittest.TestCase):
         os.makedirs(os.path.join(tmp, "src", "git-gui"))
         os.makedirs(os.path.join(tmp, "src", "compat", "win32"))
         with open(os.path.join(tmp, "src", "compat", "win32", "git.manifest"), "wb") as f:
-            f.write(b"<a>\r\n</a>\r\nx\ry\n")  # two lines end in CRLF, one more has a CR
+            f.write(b"<a>\r\n</a>\r\n" + b"<b/>\r\n" * 23)  # 25 lines, all end in CRLF
         for rel, text in (("GIT-VERSION-FILE", version), (os.path.join("git-gui", "GIT-VERSION-FILE"), gitgui)):
             if text is not None:
                 with open(os.path.join(tmp, "src", rel), "w") as f:
@@ -808,7 +815,7 @@ class CheckoutAndBuildScriptTests(unittest.TestCase):
             self.assertEqual(got, rc, (lane, describe, version, gitgui, err))
             self.assertEqual(out.endswith("passed\n"), rc == 0)
             if version is not None and gitgui is not None:
-                self.assertIn("build-in-sdk: built tree: git describe --dirty: %s; %s; %s; compat/win32/git.manifest: 2 CRLF lines\n"
+                self.assertIn("build-in-sdk: built tree: git describe --dirty: %s; %s; %s; compat/win32/git.manifest: 25 CRLF lines\n"
                               % (describe or "(git describe failed)", version.rstrip("\r"), gitgui), out)
         self.assertIn("the built tree is v1-dirty (GIT_VERSION=1), not v1 (GIT_VERSION=1): the build does not carry the expected version",
                       self.run_built_gate("unpatched", "v1-dirty", "GIT_VERSION=1", gg)[2])
@@ -819,7 +826,7 @@ class CheckoutAndBuildScriptTests(unittest.TestCase):
 
     def test_the_gate_runs_on_the_tree_makepkg_built_before_any_mingit(self):
         s, a, b, gate = self.built_gate()
-        self.assertEqual(s.count("exit 6"), 3)
+        self.assertEqual(s.count("exit 6"), 4)  # +1: the r1.9b A4 manifest gate
         self.assertTrue(all(a < m.start() < b for m in __import__("re").finditer("exit 6", s)))
         self.assertLess(s.index(self.BUILD_LINE), a)  # after makepkg's checkout, prepare() and build()
         self.assertLess(b, s.index("pkgs=()\n"))
@@ -831,6 +838,136 @@ class CheckoutAndBuildScriptTests(unittest.TestCase):
                      'want_version="GIT_VERSION=$(printf \'%s\' "${want#v}" | sed \'s/-/./g\')"\n'):
             self.assertEqual(gate.count(line), 1, line)
         self.assertIn('src="$pkg/src/git"\n', s)  # makepkg's own working copy (srcdir/git), which it checks out again
+
+
+class R19bTests(unittest.TestCase):
+    """r1.9b: patch 0003, A1, A2, A7, A9, A11, A16 and the proof job."""
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+
+    def read(self, rel):
+        with open(os.path.join(self.root, rel), encoding="utf-8") as f:
+            return f.read()
+
+    def test_patch_0003_is_present_lf_and_within_its_cap(self):
+        names = sorted(os.listdir(os.path.join(self.root, "patches")))
+        self.assertEqual(len(names), 3)
+        self.assertEqual(names[2], "0003-mingw-final-path-from-the-NT-name-inside-an-AppContainer.patch")
+        p3 = self.read(os.path.join("patches", names[2]))
+        self.assertNotIn("\r", p3)
+        changed = lambda t: len([x for x in t.split("\n") if x[:1] in "+-" and not x.startswith(("+++", "---"))])
+        self.assertLessEqual(changed(p3), 150)
+        self.assertLessEqual(sum(changed(self.read(os.path.join("patches", n))) for n in names[:2]), 300)
+        for needle in ("athena_final_path", "ATHENA_VOLUME_NAME_NT", "ERROR_ACCESS_DENIED", "is_in_app_container()",
+                       "mingw_chdir", "mingw_getcwd", "mingw_strbuf_realpath"):
+            self.assertIn(needle, p3)
+        self.assertNotIn("QueryDosDeviceW", "".join(x for x in p3.split("\n") if x.startswith("+")))
+
+    def test_a1_rsds_pointer_must_match_the_mapped_address(self):
+        a = pe_image()
+        self.assertEqual(am.codeview_guid_zeroed(a).count(b"\0"), a.count(b"\0") + 16)
+        bad = bytearray(a)
+        struct.pack_into("<I", bad, 0x400 + 24, 0x420)  # PointerToRawData moved, AddressOfRawData unchanged
+        with self.assertRaises(ValueError):
+            am.codeview_guid_zeroed(bytes(bad))
+        outside = bytearray(a)
+        struct.pack_into("<II", outside, 0x40 + 24 + 112 + 48, 0x9000, 28)  # debug directory outside every section
+        with self.assertRaises(ValueError):
+            am.codeview_guid_zeroed(bytes(outside))
+        mixed = bytearray(a)  # a POGO entry (type 13) before the CodeView entry, record moved after both entries
+        entry = bytes(mixed[0x400:0x41C])
+        record = bytes(mixed[0x41C:0x49C])
+        mixed[0x400:0x41C] = entry[:12] + struct.pack("<I", 13) + entry[16:]
+        mixed[0x41C:0x438] = entry[:20] + struct.pack("<II", 0x2038, 0x438)
+        mixed[0x438:0x438 + len(record)] = record
+        struct.pack_into("<I", mixed, 0x40 + 24 + 112 + 6 * 8 + 4, 56)
+        z = am.codeview_guid_zeroed(bytes(mixed))
+        self.assertEqual([i for i in range(len(mixed)) if z[i] != mixed[i]], list(range(0x438 + 4, 0x438 + 20)))
+
+    def test_caps_gates_and_source_tarball_are_pinned(self):
+        w = self.read(os.path.join(".github", "workflows", "build.yml"))
+        self.assertIn('echo "patch lines changed (0003): $n"\n          test "$n" -le 150\n', w)
+        s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
+        self.assertIn('if test "$mcrlf" != 25 || test "$mlines" != 25; then\n', s)
+        self.assertIn('cp "$repo"/patches/*.patch "$stage/$top/patches/"\n', s)
+        self.assertIn('mingw-w64-git) | tar -x -C "$stage/$top"', s)
+        c = self.read(os.path.join("scripts", "athena_mingit.py"))
+        self.assertIn("if draw != hraw + (rawva - hva):\n", c)
+        a = self.read(os.path.join("tools", "acprobe", "acprobe.c"))
+        self.assertIn('proof_result(L"cleanup", ok,', a)
+
+    def test_a2_signatures_on_both_sides(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        off, un = os.path.join(d, "off"), os.path.join(d, "un")
+        tree(off, {"ucrt64/bin/git.exe": pe_image(guid=b"O" * 16, signed=True)})
+        tree(un, {"ucrt64/bin/git.exe": pe_image(guid=b"U" * 16, signed=True)})
+        quiet(am.cmd_zip, off, os.path.join(d, "off.zip"))
+        quiet(am.cmd_strip, un)
+        quiet(am.cmd_zip, un, os.path.join(d, "un.zip"))
+        rc, out = quiet(am.cmd_compare_official, os.path.join(d, "un.zip"), os.path.join(d, "off.zip"))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("Authenticode signatures removed: 2\n", out)
+        a, b = pe_image(signed=True, guid=b"O" * 16), pe_image(signed=True, guid=b"U" * 16)
+        self.assertEqual(am.authenticode_stripped(a), pe_image(guid=b"O" * 16))
+        self.assertEqual(am.authenticode_stripped(b), pe_image(guid=b"U" * 16))
+
+    def test_a7_conf_lines_are_anchored_at_a_line_start(self):
+        s = self.read(os.path.join("scripts", "ci", "build-in-sdk.sh"))
+        anchor = "\ngrep -qF 'for c in \"$MAKEPKG_CONF.d\"/*.conf; do' /usr/share/makepkg/util/config.sh ||\n"
+        self.assertEqual(s.count(anchor), 1)
+        prefixed = s.replace(anchor, anchor.replace("\ngrep", "\n! grep", 1), 1)
+        self.assertEqual(prefixed.count(anchor), 0)  # mutation N80: a prefix on the line no longer matches
+
+    def test_a11_pin_has_the_four_new_fields(self):
+        import hashlib
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        top = os.path.join(d, "m")
+        tree(top)
+        quiet(am.cmd_strip, top)
+        z = os.path.join(d, "m.zip")
+        quiet(am.cmd_zip, top, z)
+        args = {"--version": "2.56.1.windows.2", "--build": "2", "--release-date": "2026-11-30", "--floor": "2.56.1.windows.2",
+                "--url": "https://x/m.zip", "--source-url": "https://x"}
+        pin = json.loads(quiet(am.cmd_pin, z, args)[1])
+        names = sorted(n for n in os.listdir(os.path.join(self.root, "patches")) if n.endswith(".patch"))
+        series = b"".join(open(os.path.join(self.root, "patches", n), "rb").read() for n in names)
+        up = json.loads(self.read("UPSTREAM.json"))
+        self.assertEqual(pin["patchSeriesSha256"], hashlib.sha256(series).hexdigest())
+        self.assertEqual((pin["upstreamTag"], pin["upstreamCommit"]), (up["gfwTag"], up["gfwCommit"]))
+        self.assertEqual(pin["licenses"], ["GPL-2.0-only"])
+        self.assertEqual(up["athenaBuild"], 2)
+
+    def test_workflow_caps_proof_and_draft_first_release(self):
+        w = self.read(os.path.join(".github", "workflows", "build.yml"))
+        self.assertIn("Patch size cap (0003 at most 150 changed lines)", w)
+        self.assertIn("patches/0001-*.patch patches/0002-*.patch", w)
+        proof = w[w.index("\n  proof:\n"):w.index("\n  release:\n")]
+        self.assertIn("needs: verify\n", proof)
+        self.assertIn("runs-on: windows-2025", proof)
+        self.assertIn("run-proof-as-std.ps1", proof)
+        self.assertIn("9f058f66dead5fb24f69fd068a691cdfa170efc5dd902cf57c62c9e6c79b0198", proof)
+        self.assertIn("needs: [verify, proof]", w)
+        self.assertIn("./t0060-path-utils.sh && ./t1504-ceiling-dirs.sh", w)
+        rel = w[w.index("\n  release:\n"):]
+        self.assertLess(rel.index("--draft"), rel.index("gh release upload"))
+        self.assertLess(rel.index("gh release upload"), rel.index("--draft=false"))
+        self.assertIn("Source offer:", rel)
+        self.assertNotIn('gh release create "$REF_NAME" dist-release/*', w)
+
+    def test_proof_launcher_grants_only_its_own_folders_and_fails_closed(self):
+        c = self.read(os.path.join("tools", "acprobe", "acprobe.c"))
+        p = c[c.index("r1.9b proof mode"):c.index("int wmain(")]
+        self.assertIn("CreateAppContainerProfile", p)
+        self.assertIn("DeleteAppContainerProfile", p)
+        self.assertEqual(p.count("GRANT_ACCESS"), 5)
+        self.assertNotIn("MountPointManager", p)
+        for i in ("1", "2", "3", "4", "5", "6", "7", "8", "9", "10a", "cleanup"):
+            self.assertIn('proof_result(L"%s"' % i, p)
+        ps = self.read(os.path.join("tools", "acprobe", "run-proof-as-std.ps1"))
+        self.assertIn("Remove-LocalUser", ps)
+        self.assertNotIn("C:\\Users /grant", ps)
+
 
 if __name__ == "__main__":
     unittest.main()

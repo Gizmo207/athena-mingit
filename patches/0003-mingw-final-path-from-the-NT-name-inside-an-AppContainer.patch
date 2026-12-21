@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Athena Architect <architect@athena.local>
+Date: Mon, 21 Dec 2026 18:00:00 -0500
+Subject: [PATCH 3/3] mingw: final path from the NT name inside an AppContainer
+
+On Windows Server 2025 and Windows Server 2022, GetFinalPathNameByHandleW
+with the default VOLUME_NAME_DOS fails with ERROR_ACCESS_DENIED inside a
+classic AppContainer, and GetLongPathNameW is denied too, so mingw_getcwd
+fails with "Unable to read current working directory: Permission denied"
+(athena-mingit probe run 50918292585). The VOLUME_NAME_NT form of the same
+handle succeeds there, and so does the NT query of the system directory.
+
+Only when the DOS form failed with ERROR_ACCESS_DENIED and the process
+token is an AppContainer, ask the same handle for its NT name and map it
+to a DOS path: the system volume's NT prefix (\Device\HarddiskVolumeN,
+read from a handle to the system directory) must match byte for byte and
+be followed by the end or a backslash; it is replaced by the system
+directory's drive letter, uppercased. mingw_getcwd, mingw_strbuf_realpath
+and mingw_chdir use it.
+
+Anything else gives no path and the caller fails closed with EACCES (or
+ENAMETOOLONG when the result does not fit): another volume, a prefix that
+does not match (\Device\HarddiskVolume30 for \Device\HarddiskVolume3),
+UNC names (\Device\Mup\...), a system directory without a drive letter,
+or any call failing. When the gate holds, mingw_getcwd never reaches its
+GetLongPathNameW or raw current-directory fallback. Outside an
+AppContainer, and for any other error, the behaviour is upstream's.
+
+Athena-Patch: 0003 (athena-mingit)
+---
+diff --git a/compat/mingw.c b/compat/mingw.c
+index 957a99a..f07d0a6 100644
+--- a/compat/mingw.c
++++ b/compat/mingw.c
+@@ -1560,9 +1560,108 @@ int mingw_access(const char *filename, int mode)
+ /* cached length of current directory for handle_long_path */
+ static int current_directory_len = 0;
+ 
++/*
++ * Athena 0003: inside an AppContainer on Windows Server 2025/2022 the DOS form of
++ * GetFinalPathNameByHandleW is denied (ERROR_ACCESS_DENIED); the NT form works.
++ * Map \Device\HarddiskVolumeN\... of the same handle to <system drive>:\...
++ */
++#define ATHENA_VOLUME_NAME_NT 0x2
++
++static int athena_nt_prefix_len(const wchar_t *nt)
++{
++	int i;
++
++	if (wcsncmp(nt, L"\\Device\\", 8))
++		return -1;
++	for (i = 8; nt[i] && nt[i] != L'\\'; i++)
++		;
++	return i > 8 ? i : -1;
++}
++
++/* Pure: X: + nt after prefix; length, needed size + 1 if cap is too small, 0 if rejected. */
++static DWORD athena_map_nt_to_dos(const wchar_t *nt, const wchar_t *prefix, wchar_t drive,
++				 wchar_t *out, DWORD cap)
++{
++	size_t plen = wcslen(prefix), need;
++	const wchar_t *tail;
++
++	if (athena_nt_prefix_len(prefix) < 0 || (size_t)athena_nt_prefix_len(prefix) != plen ||
++	    wcsncmp(nt, prefix, plen) || (nt[plen] && nt[plen] != L'\\'))
++		return 0;
++	tail = nt[plen] ? nt + plen : L"\\";
++	need = 2 + wcslen(tail);
++	if (need >= cap)
++		return (DWORD)need + 1;
++	out[0] = drive;
++	out[1] = L':';
++	wcscpy(out + 2, tail);
++	return (DWORD)need;
++}
++
++/* 1 and the system volume prefix + uppercased drive letter; 0 if unknown (cached either way). */
++static int athena_system_volume(wchar_t *prefix, wchar_t *drive)
++{
++	static int state;
++	static wchar_t cached_prefix[MAX_PATH], cached_drive;
++	wchar_t sysdir[MAX_PATH], nt[MAX_LONG_PATH];
++	HANDLE h;
++	DWORD n;
++	int plen = -1;
++
++	if (!state) {
++		state = -1;
++		n = GetSystemDirectoryW(sysdir, ARRAY_SIZE(sysdir));
++		if (n >= 3 && n < ARRAY_SIZE(sysdir) && sysdir[1] == L':' && sysdir[2] == L'\\' &&
++		    ((sysdir[0] >= L'A' && sysdir[0] <= L'Z') || (sysdir[0] >= L'a' && sysdir[0] <= L'z'))) {
++			h = CreateFileW(sysdir, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++					NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
++			if (h != INVALID_HANDLE_VALUE) {
++				n = GetFinalPathNameByHandleW(h, nt, ARRAY_SIZE(nt), ATHENA_VOLUME_NAME_NT);
++				CloseHandle(h);
++				if (n && n < ARRAY_SIZE(nt) && (plen = athena_nt_prefix_len(nt)) > 0 &&
++				    plen < ARRAY_SIZE(cached_prefix)) {
++					wmemcpy(cached_prefix, nt, plen);
++					cached_prefix[plen] = L'\0';
++					cached_drive = towupper(sysdir[0]);
++					state = 1;
++				}
++			}
++		}
++	}
++	if (state != 1)
++		return 0;
++	wcscpy(prefix, cached_prefix);
++	*drive = cached_drive;
++	return 1;
++}
++
++/*
++ * The final path of h: the DOS form, or, only if that failed with ERROR_ACCESS_DENIED inside an
++ * AppContainer, the NT form mapped to the system drive (*gated = 1). Returns 0 when no path is proven.
++ */
++static DWORD athena_final_path(HANDLE h, wchar_t *out, DWORD cap, int *gated)
++{
++	wchar_t nt[MAX_LONG_PATH], prefix[MAX_PATH], drive;
++	DWORD ret = GetFinalPathNameByHandleW(h, out, cap, 0), err = GetLastError(), n;
++
++	*gated = !ret && err == ERROR_ACCESS_DENIED && is_in_app_container();
++	if (!*gated) {
++		SetLastError(err);
++		return ret;
++	}
++	n = GetFinalPathNameByHandleW(h, nt, ARRAY_SIZE(nt), ATHENA_VOLUME_NAME_NT);
++	ret = 0;
++	if (n && n < ARRAY_SIZE(nt) && athena_system_volume(prefix, &drive))
++		ret = athena_map_nt_to_dos(nt, prefix, drive, out, cap);
++	if (!ret)
++		SetLastError(ERROR_ACCESS_DENIED);
++	return ret;
++}
++
+ int mingw_chdir(const char *dirname)
+ {
+-	int result;
++	int result, gated;
++	DWORD ret;
+ 	wchar_t wdirname[MAX_LONG_PATH];
+ 	if (xutftowcs_long_path(wdirname, dirname) < 0)
+ 		return -1;
+@@ -1575,12 +1674,13 @@ int mingw_chdir(const char *dirname)
+ 			errno = err_win_to_posix(GetLastError());
+ 			return -1;
+ 		}
+-		if (!GetFinalPathNameByHandleW(hnd, wdirname, ARRAY_SIZE(wdirname), 0)) {
+-			errno = err_win_to_posix(GetLastError());
+-			CloseHandle(hnd);
++		ret = athena_final_path(hnd, wdirname, ARRAY_SIZE(wdirname), &gated);
++		CloseHandle(hnd);
++		if (gated ? (!ret || ret >= ARRAY_SIZE(wdirname)) : !ret) {
++			errno = gated ? (ret ? ENAMETOOLONG : EACCES) :
++					err_win_to_posix(GetLastError());
+ 			return -1;
+ 		}
+-		CloseHandle(hnd);
+ 	}
+ 
+ 	result = _wchdir(normalize_ntpath(wdirname));
+@@ -2042,7 +2142,7 @@ char *mingw_strbuf_realpath(struct strbuf *resolved, const char *path)
+ 	wchar_t wpath[MAX_LONG_PATH];
+ 	HANDLE h;
+ 	DWORD ret;
+-	int len;
++	int len, gated;
+ 	const char *last_component = NULL;
+ 	char *append = NULL;
+ 
+@@ -2092,10 +2192,13 @@ char *mingw_strbuf_realpath(struct strbuf *resolved, const char *path)
+ 		return NULL;
+ 	}
+ 
+-	ret = GetFinalPathNameByHandleW(h, wpath, ARRAY_SIZE(wpath), 0);
++	ret = athena_final_path(h, wpath, ARRAY_SIZE(wpath), &gated);
+ 	CloseHandle(h);
+-	if (!ret || ret >= ARRAY_SIZE(wpath))
++	if (!ret || ret >= ARRAY_SIZE(wpath)) {
++		if (gated)
++			errno = ret ? ENAMETOOLONG : EACCES;
+ 		goto realpath_failed;
++	}
+ 
+ 	len = wcslen(wpath) * 3;
+ 	strbuf_grow(resolved, len);
+@@ -2120,6 +2223,7 @@ char *mingw_getcwd(char *pointer, int len)
+ 	wchar_t cwd[MAX_PATH], wpointer[MAX_PATH];
+ 	DWORD ret = GetCurrentDirectoryW(ARRAY_SIZE(cwd), cwd);
+ 	HANDLE hnd;
++	int gated;
+ 
+ 	if (!ret || ret >= ARRAY_SIZE(cwd)) {
+ 		errno = ret ? ENAMETOOLONG : err_win_to_posix(GetLastError());
+@@ -2129,8 +2233,13 @@ char *mingw_getcwd(char *pointer, int len)
+ 			  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+ 			  OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+ 	if (hnd != INVALID_HANDLE_VALUE) {
+-		ret = GetFinalPathNameByHandleW(hnd, wpointer, ARRAY_SIZE(wpointer), 0);
++		ret = athena_final_path(hnd, wpointer, ARRAY_SIZE(wpointer), &gated);
+ 		CloseHandle(hnd);
++		if (gated && (!ret || ret >= ARRAY_SIZE(wpointer))) {
++			/* fail closed: no GetLongPathNameW, no raw current directory */
++			errno = ret ? ENAMETOOLONG : EACCES;
++			return NULL;
++		}
+ 		if (!ret || ret >= ARRAY_SIZE(wpointer)) {
+ 			ret = GetLongPathNameW(cwd, wpointer, ARRAY_SIZE(wpointer));
+ 			if (!ret || ret >= ARRAY_SIZE(wpointer)) {

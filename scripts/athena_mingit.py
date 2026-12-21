@@ -121,8 +121,22 @@ def cmd_pin(zpath, a):
         "upstreamReleaseDate": a["--release-date"],
         "securityFloor": a["--floor"],
         "sourceUrl": a["--source-url"],
-        "files": [{"path": p.replace("/", "\\"), "size": len(b), "sha256": sha256(b)} for p, b in sorted(files.items())],
     }
+    # A11 (r1.9b): the patch series and the upstream it applies to, and the licence. Packet 160 teaches the harness
+    # these four keys.
+    names = sorted(n for n in os.listdir(os.path.join(ROOT, "patches")) if n.endswith(".patch"))
+    series = b"".join(open(os.path.join(ROOT, "patches", n), "rb").read() for n in names)
+    with open(os.path.join(ROOT, "UPSTREAM.json"), encoding="utf-8") as f:
+        up = json.load(f)
+    pin.update({
+        "patchSeriesSha256": sha256(series),
+        "upstreamTag": up["gfwTag"],
+        "upstreamCommit": up["gfwCommit"],
+        "licenses": ["GPL-2.0-only"],
+    })
+    pin.update({
+        "files": [{"path": p.replace("/", "\\"), "size": len(b), "sha256": sha256(b)} for p, b in sorted(files.items())],
+    })
     json.dump(pin, sys.stdout, indent=2)
     sys.stdout.write("\n")
 
@@ -224,6 +238,17 @@ def codeview_guid_zeroed(b):
         dtype, dsize, rawva, draw = struct.unpack_from("<IIII", b, e + 12)
         if dtype != 2:
             continue
+        # A1 (r1.9b): PointerToRawData must be AddressOfRawData mapped through the section that holds it, and the
+        # whole record must lie inside that section's raw data. Anything else fails closed.
+        holds = [(va, raw, rsz) for va, vsz, raw, rsz in secs
+                 if rsz and va <= rawva and rawva + dsize <= va + min(vsz or rsz, rsz)]
+        if len(holds) != 1:
+            raise ValueError("the CodeView record's AddressOfRawData is not inside exactly one section")
+        hva, hraw, hrsz = holds[0]
+        if draw != hraw + (rawva - hva):
+            raise ValueError("the CodeView record's PointerToRawData does not match its AddressOfRawData")
+        if not hraw <= draw or draw + dsize > hraw + hrsz:
+            raise ValueError("the CodeView record is not inside its section's raw data")
         if dsize < 24 or draw + dsize > len(b) or b[draw:draw + 4] != b"RSDS":
             raise ValueError("a CodeView debug entry is not an RSDS record")
         m[draw + 4:draw + 20] = b"\0" * 16

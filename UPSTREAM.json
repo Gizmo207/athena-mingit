@@ -5,7 +5,7 @@
   "version": "2.56.1.windows.2",
   "upstreamReleaseDate": "2026-11-30",
   "securityFloor": "2.56.1.windows.2",
-  "athenaBuild": 1,
+  "athenaBuild": 2,
   "officialMinGit": {
     "url": "https://github.com/git-for-windows/git/releases/download/v2.56.1.windows.2/MinGit-2.56.1.2-64-bit.zip",
     "size": 52686313,

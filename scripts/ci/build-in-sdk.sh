@@ -77,7 +77,26 @@ fi
 # then git reset --hard HEAD under the clone's own core.autocrlf=true (the content is clean, so it rewrites only the
 # index): no entry is racy when makepkg checks the tree out again. (rev 1.8) This alone did not stop run 49973122125
 # from building <version>.dirty; the cause was SOURCE_DATE_EPOCH (see the makepkg call below).
-t0="$(date +%s)"; while test "$(date +%s)" -le "$t0"; do sleep 0.2; done
+# (r1.9b, A5) The wall clock can be ahead of the file clock (coarse mtime clock lag, Reviewer r1.8 Medium), so the
+# wait ends only when a probe file written now has an mtime second later than the newest tracked file's mtime second.
+newest=0
+git -C "$src" ls-files -z >"$src/.git/athena-files" || { echo "git ls-files failed" >&2; exit 3; }
+while IFS= read -r -d '' f; do
+  m="$(stat -c %Y "$src/$f")" || { echo "cannot read the mtime of $f" >&2; exit 3; }
+  if test "$m" -gt "$newest"; then newest="$m"; fi
+done <"$src/.git/athena-files"
+rm -f "$src/.git/athena-files"
+probe="$src/.git/athena-mtime-probe"
+tries=0
+while :; do
+  rm -f "$probe"; : >"$probe"
+  test "$(stat -c %Y "$probe")" -gt "$newest" && break
+  tries=$((tries + 1))
+  test "$tries" -le 150 || { echo "the file clock did not pass the newest tracked file's mtime in 30 s" >&2; exit 3; }
+  sleep 0.2
+done
+rm -f "$probe"
+echo "build-in-sdk: waited until a probe file's mtime was later than the newest tracked file's ($newest)"
 git -C "$src" reset -q --hard HEAD
 # What GIT-VERSION-GEN will see: the PKGBUILD's own GIT_CONFIG_PARAMETERS value, read from the pinned PKGBUILD.
 test "$(grep -c '^export GIT_CONFIG_PARAMETERS=' "$pkg/PKGBUILD")" = 1 || { echo "expected one GIT_CONFIG_PARAMETERS line in the PKGBUILD" >&2; exit 3; }
@@ -108,6 +127,14 @@ mkdir -p /etc/makepkg_mingw.conf.d
 printf 'SOURCE_DATE_EPOCH=%s\n' "$SOURCE_DATE_EPOCH" >/etc/makepkg_mingw.conf.d/athena-source-date-epoch.conf
 echo "build-in-sdk: makepkg starts without SOURCE_DATE_EPOCH (REPRODUCIBLE off, as in the official build); its config sets SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"
 (cd "$src" && env -u SOURCE_DATE_EPOCH /usr/src/build-extra/please.sh build-mingw-w64-git --only-x86_64 -o "$out/pkg" HEAD)
+# (r1.9b, A3) Log what build() gets, and check that makepkg-mingw reads /etc/makepkg_mingw.conf (which sources the .d files).
+echo "build-in-sdk: SOURCE_DATE_EPOCH at the makepkg start: unset (removed from please.sh's environment); set by its config for build(): $(sed -n 's/^SOURCE_DATE_EPOCH=//p' /etc/makepkg_mingw.conf.d/athena-source-date-epoch.conf)"
+if ! grep -qF -- '--config /etc/makepkg_mingw.conf' /usr/src/build-extra/please.sh 2>/dev/null &&
+   ! grep -qF -- '--config /etc/makepkg_mingw.conf' /usr/bin/makepkg-mingw 2>/dev/null &&
+   ! grep -qF -- '--config /etc/makepkg_mingw.conf' /usr/src/build-extra/makepkg-mingw 2>/dev/null; then
+  echo "makepkg-mingw is not called with --config /etc/makepkg_mingw.conf" >&2; exit 3
+fi
+echo "build-in-sdk: makepkg-mingw uses --config /etc/makepkg_mingw.conf"
 # (rev 1.8) The gate runs on the tree makepkg built: its working copy src/git after its own checkout, prepare() and
 # build(), and the version files make wrote there. Every lane (Architect ruling, Dec 16 2026: the patched build ships),
 # fail closed (status 6) before any MinGit is made.
@@ -120,6 +147,11 @@ built_version="$(cat "$src/GIT-VERSION-FILE")"; built_version="${built_version%$
 built_gitgui="$(cat "$src/git-gui/GIT-VERSION-FILE")"
 built_describe="$(GIT_CONFIG_PARAMETERS="$gcp" git -C "$src" describe --dirty --match='v[0-9]*')" || built_describe="(git describe failed)"
 echo "build-in-sdk: built tree: git describe --dirty: $built_describe; $built_version; $built_gitgui; compat/win32/git.manifest: $(grep -c $'\r$' "$manifest") CRLF lines"
+# (r1.9b, A4) windres embeds the manifest byte for byte: all 25 lines must end in CRLF, as in the official build.
+mcrlf="$(grep -c $'\r$' "$manifest" || true)"; mlines="$(wc -l <"$manifest" | tr -d ' ')"
+if test "$mcrlf" != 25 || test "$mlines" != 25; then
+  echo "compat/win32/git.manifest has $mcrlf CRLF lines of $mlines, not 25 of 25" >&2; exit 6
+fi
 want_version="GIT_VERSION=$(printf '%s' "${want#v}" | sed 's/-/./g')"
 if test "$built_describe" != "$want" || test "$built_version" != "$want_version"; then
   echo "the built tree is $built_describe ($built_version), not $want ($want_version): the build does not carry the expected version" >&2; exit 6
@@ -138,8 +170,28 @@ for p in "$out"/pkg/mingw-w64-ucrt-x86_64-*.pkg.tar.*; do
   esac
 done
 ls "$out"/pkg/mingw-w64-ucrt-x86_64-git-[0-9]*.pkg.tar.* >/dev/null || { echo "no git package was built" >&2; exit 4; }
+# (r1.9b, A3, Reviewer I5) make_installers runs with the job's SOURCE_DATE_EPOCH; it only packages the built files.
+echo "build-in-sdk: make_installers runs with SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-unset} (packaging only; the exes were built above)"
 /usr/src/build-extra/please.sh make_installers_from_mingw_w64_git --version="$GFW_VERSION" -o "$out" --mingit "${pkgs[@]}"
 zips=("$out"/MinGit-*-64-bit.zip)
 test "${#zips[@]}" = 1 && test -f "${zips[0]}" || { echo "expected exactly one MinGit zip in $out" >&2; exit 4; }
 ls -l "${zips[0]}"
-if test "$lane" = patched; then git -C "$src" archive --format=tar.gz --prefix="git-$GFW_VERSION-athena/" -o "$out/source.tar.gz" HEAD; fi
+if test "$lane" = patched; then
+  # (r1.9b, A10) The corresponding source: the upstream tag, the patched tree (marked modified), the patch series
+  # marked as modified, and the build inputs (UPSTREAM.json, athena/, scripts/, the pinned PKGBUILD folder).
+  top="git-$GFW_VERSION-athena"
+  stage="$out/source-stage"
+  rm -rf "$stage"; mkdir -p "$stage/$top"
+  git -C "$mirror" archive --format=tar --prefix="$top/upstream/" "$GFW_TAG" | tar -x -C "$stage"
+  git -C "$src" archive --format=tar --prefix="$top/patched/" HEAD | tar -x -C "$stage"
+  mkdir -p "$stage/$top/patches"
+  cp "$repo"/patches/*.patch "$stage/$top/patches/"
+  cp "$repo/UPSTREAM.json" "$stage/$top/UPSTREAM.json"
+  cp -R "$repo/athena" "$repo/scripts" "$stage/$top/"
+  (cd /usr/src/MINGW-packages && git archive --format=tar HEAD mingw-w64-git) | tar -x -C "$stage/$top" ||
+    { echo "cannot archive the pinned mingw-w64-git folder" >&2; exit 4; }
+  printf 'Athena MinGit %s is Git for Windows %s with the Athena patches in patches/ (modified, GPLv2).\nupstream/: the upstream tag %s (%s).\npatched/: the upstream source with patches/ applied (modified).\n' \
+    "$GFW_VERSION" "$GFW_TAG" "$GFW_TAG" "$GFW_COMMIT" >"$stage/$top/MODIFIED.txt"
+  tar -czf "$out/source.tar.gz" -C "$stage" "$top"
+  rm -rf "$stage"
+fi

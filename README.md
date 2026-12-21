@@ -93,6 +93,21 @@ sha256sum -c SHA256SUMS
 gh attestation verify MinGit-2.56.1.2-athena.1-64-bit.zip -R Gizmo207/athena-mingit
 ```
 
+## Rev 1.9b: patch 0003 and the AppContainer proof
+
+- `patches/0003-mingw-final-path-from-the-NT-name-inside-an-AppContainer.patch`: on Windows Server 2025 and 2022 the DOS
+  form of `GetFinalPathNameByHandleW` is denied inside a classic AppContainer (probe run 50918292585). Only then, and only
+  inside an AppContainer, `mingw_getcwd`, `mingw_strbuf_realpath` and `mingw_chdir` map the NT name of the same handle to
+  the system drive. Any other volume or failure fails closed (`EACCES`, or `ENAMETOOLONG` when the result does not fit).
+- Patch caps: 0001 + 0002 at most 300 changed lines; 0003 at most 150.
+- The `patched-a` lane runs Git for Windows' `t0060-path-utils.sh` and `t1504-ceiling-dirs.sh` right after the build.
+- The `proof` job (windows-2025, standard user, after `verify`) runs `acprobe proof`: assertions 1-9 and 10a inside a
+  self-contained AppContainer, with the published athena.1 zip (sha256 `9f058f66...0198`) as the control. Grants go only
+  to the run's own folders. The release job needs `verify` and `proof`.
+- The source tarball holds `upstream/`, `patched/`, `patches/`, the build inputs and `MODIFIED.txt`. `pin.json` adds
+  `patchSeriesSha256`, `upstreamTag`, `upstreamCommit` and `licenses` (packet 160 teaches the harness these keys).
+- A release is created as a draft, gets its assets, and is then published (immutable releases).
+
 ## License
 
 Git is GPL-2.0-only; the zip keeps Git for Windows' `LICENSE.txt`, and every release attaches the exact patched source.
