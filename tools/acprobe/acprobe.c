@@ -682,7 +682,7 @@ static int proof(const wchar_t *pdir, const wchar_t *cdir, const wchar_t *prel, 
 	DWORD code;
 	int ok = 1, g_run = 0, g_p = 0, g_c = 0, g_self = 0, subst_done = 0;
 	wchar_t selfdir[BUF];
-	wchar_t drive;
+	wchar_t drive = 0;
 
 	host_facts();
 	if (FAILED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &lad))) {
