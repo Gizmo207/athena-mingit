@@ -671,13 +671,57 @@ static int ceiling_case(const wchar_t *exe, const wchar_t *sub, const wchar_t *f
 	return ok;
 }
 
+static int resolve_local_appdata(wchar_t *prof, DWORD pcap, wchar_t *lad, DWORD lcap)
+{
+	HANDLE tok = NULL;
+	DWORD plen = pcap, gerr = 0;
+	PWSTR kf = NULL;
+	HRESULT hr = E_FAIL;
+
+	prof[0] = 0;
+	lad[0] = 0;
+	if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+		if (!GetUserProfileDirectoryW(tok, prof, &plen)) {
+			gerr = GetLastError();
+			prof[0] = 0;
+		}
+		CloseHandle(tok);
+	} else {
+		gerr = GetLastError();
+	}
+	if (prof[0]) {
+		wchar_t appdata[BUF];
+
+		_snwprintf(appdata, BUF - 1, L"%ls\\AppData", prof);
+		appdata[BUF - 1] = 0;
+		CreateDirectoryW(appdata, NULL);
+		_snwprintf(lad, lcap - 1, L"%ls\\AppData\\Local", prof);
+		lad[lcap - 1] = 0;
+		CreateDirectoryW(lad, NULL);
+		say(L"setup profile-dir=%ls localappdata=%ls source=GetUserProfileDirectoryW", prof, lad);
+		return 1;
+	}
+	hr = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_CREATE, NULL, &kf);
+	if (SUCCEEDED(hr) && kf && kf[0]) {
+		wcsncpy(lad, kf, lcap - 1);
+		lad[lcap - 1] = 0;
+		CoTaskMemFree(kf);
+		say(L"setup localappdata=%ls source=SHGetKnownFolderPath", lad);
+		return 1;
+	}
+	if (kf)
+		CoTaskMemFree(kf);
+	say(L"setup localappdata err=1 profile-err=%lu kf-hr=0x%08lx", gerr, (unsigned long)hr);
+	return 0;
+}
+
 static int proof(const wchar_t *pdir, const wchar_t *cdir, const wchar_t *prel, const wchar_t *crel, const wchar_t *dws)
 {
 	wchar_t ceilp[BUF], ceils[BUF];
 	wchar_t ws[BUF], exe[BUF], probeexe[BUF], parent[BUF], sub[BUF], j[BUF], outside[BUF], janc[BUF], jws[BUF];
 	wchar_t fin[BUF], finparent[BUF], t[8 * BUF], self[BUF], dpath[BUF];
+	wchar_t prof[BUF], lad[BUF], tmpdir[BUF], roaming[BUF];
 	LPWSTR sidstr = NULL;
-	PWSTR lad = NULL;
 	HRESULT hr;
 	DWORD code;
 	int ok = 1, g_run = 0, g_p = 0, g_c = 0, g_self = 0, subst_done = 0;
@@ -685,20 +729,26 @@ static int proof(const wchar_t *pdir, const wchar_t *cdir, const wchar_t *prel, 
 	wchar_t drive = 0;
 
 	host_facts();
-	if (FAILED(SHGetKnownFolderPath(&FOLDERID_LocalAppData, 0, NULL, &lad))) {
-		say(L"setup localappdata err=1");
+	if (!resolve_local_appdata(prof, BUF, lad, BUF))
 		return 3;
+	_snwprintf(tmpdir, BUF - 1, L"%ls\\Temp", lad);
+	tmpdir[BUF - 1] = 0;
+	CreateDirectoryW(tmpdir, NULL);
+	if (prof[0]) {
+		_snwprintf(roaming, BUF - 1, L"%ls\\AppData\\Roaming", prof);
+		roaming[BUF - 1] = 0;
+		CreateDirectoryW(roaming, NULL);
+		SetEnvironmentVariableW(L"USERPROFILE", prof);
+		SetEnvironmentVariableW(L"HOME", prof);
+		SetEnvironmentVariableW(L"APPDATA", roaming);
 	}
-	_snwprintf(proof_run_dir, BUF - 1, L"%ls\\Temp\\acproof-%lu", lad, GetCurrentProcessId());
-	CoTaskMemFree(lad);
+	SetEnvironmentVariableW(L"LOCALAPPDATA", lad);
+	SetEnvironmentVariableW(L"TEMP", tmpdir);
+	SetEnvironmentVariableW(L"TMP", tmpdir);
+	_snwprintf(proof_run_dir, BUF - 1, L"%ls\\acproof-%lu", tmpdir, GetCurrentProcessId());
 	proof_run_dir[BUF - 1] = 0;
-	{
-		wchar_t tmp[BUF];
-		_snwprintf(tmp, BUF - 1, L"%ls\\..", proof_run_dir);
-		CreateDirectoryW(tmp, NULL);
-	}
 	if (!CreateDirectoryW(proof_run_dir, NULL)) {
-		say(L"setup run folder err=%lu", GetLastError());
+		say(L"setup run folder err=%lu path=%ls", GetLastError(), proof_run_dir);
 		return 3;
 	}
 	_snwprintf(parent, BUF - 1, L"%ls\\p", proof_run_dir);
@@ -724,6 +774,7 @@ static int proof(const wchar_t *pdir, const wchar_t *cdir, const wchar_t *prel, 
 		hr = DeriveAppContainerSidFromAppContainerName(ac_name, &ac_sid);
 	if (FAILED(hr)) {
 		say(L"setup profile hr=0x%08lx", (unsigned long)hr);
+		remove_tree(proof_run_dir);
 		return 3;
 	}
 	if (ConvertSidToStringSidW(ac_sid, &sidstr)) {
