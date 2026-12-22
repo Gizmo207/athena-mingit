@@ -632,12 +632,32 @@ static DWORD proof_exec(int inside, const wchar_t *label, const wchar_t *exe, co
 
 static int make_junction(const wchar_t *link, const wchar_t *target)
 {
-	wchar_t cmd[4 * BUF], sys[BUF];
+	wchar_t cmd[4 * BUF], sys[BUF], comspec[BUF];
+	STARTUPINFOW si;
+	PROCESS_INFORMATION pi;
+	DWORD code = 1, attrs;
 
 	GetSystemDirectoryW(sys, BUF);
-	_snwprintf(cmd, 4 * BUF - 1, L"\"%ls\\cmd.exe\" /c mklink /J \"%ls\" \"%ls\" >nul", sys, link, target);
+	_snwprintf(comspec, BUF - 1, L"%ls\\cmd.exe", sys);
+	comspec[BUF - 1] = 0;
+	_snwprintf(cmd, 4 * BUF - 1, L"\"%ls\" /d /c \"mklink /J \"%ls\" \"%ls\"\"", comspec, link, target);
 	cmd[4 * BUF - 1] = 0;
-	return _wsystem(cmd) == 0 && (GetFileAttributesW(link) & FILE_ATTRIBUTE_REPARSE_POINT);
+	ZeroMemory(&si, sizeof(si));
+	si.cb = sizeof(si);
+	if (!CreateProcessW(comspec, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+		say(L"make_junction CreateProcessW err=%lu link=%ls target=%ls", GetLastError(), link, target);
+		return 0;
+	}
+	WaitForSingleObject(pi.hProcess, 30000);
+	GetExitCodeProcess(pi.hProcess, &code);
+	CloseHandle(pi.hThread);
+	CloseHandle(pi.hProcess);
+	attrs = GetFileAttributesW(link);
+	if (code != 0 || attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_REPARSE_POINT)) {
+		say(L"make_junction failed exit=%lu attrs=0x%08lx link=%ls target=%ls", code, (unsigned long)attrs, link, target);
+		return 0;
+	}
+	return 1;
 }
 
 /* A ceiling spelling with forward slashes (git's ceiling list is separated by ';'). */
@@ -982,9 +1002,9 @@ static int proof(const wchar_t *pdir, const wchar_t *cdir, const wchar_t *prel, 
 		if (g_d)
 			set_access(dws, FILE_ALL_ACCESS, REVOKE_ACCESS);
 	}
-	/* 9 (trace): GIT_TRACE_SETUP=1 for the patched toplevel; no line may name an NT path. */
+	/* 9 (trace): GIT_TRACE_SETUP=1 for a RUN_SETUP builtin (status; rev-parse skips trace_repo_setup); no line may name an NT path. */
 	SetEnvironmentVariableW(L"GIT_TRACE_SETUP", L"1");
-	code = proof_exec(1, L"trace-setup", exe, L"rev-parse --show-toplevel", ws, t, 8 * BUF);
+	code = proof_exec(1, L"trace-setup", exe, L"status --porcelain", ws, t, 8 * BUF);
 	proof_result(L"9t", code == 0 && wcsstr(t, L"setup:") && !has_bad_path(t), L"exit=%lu trace has setup lines=%d bad NT path=%d",
 		     code, wcsstr(t, L"setup:") != NULL, has_bad_path(t));
 	SetEnvironmentVariableW(L"GIT_TRACE_SETUP", NULL);
